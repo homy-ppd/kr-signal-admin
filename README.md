@@ -1,7 +1,7 @@
 # 초록불 지도 · 관리자 콘솔 (`web-apps/kr-signal-admin/`)
 
 박대원 님이 들어 주신 피드백·수정사항·신고를 **바로바로(실시간)** 확인하고 처리하는 운영 콘솔입니다.
-기존 `web-apps/eco-signal/` 과는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
+기존 일반 사이트(`homy-ppd/kr-signal`)와는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
 
 - 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` 2종(★ 모두 미실행·승인 대기)
 - 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
@@ -22,7 +22,7 @@
 | ⑦ 비밀키 금지 | 공개 메타(`supabase-url`, `supabase-anon-key`)만 사용. `service_role`/`secret` 키는 값·안내문 모두 금지(입력창에 넣어도 거부). |
 | ⑧ 실제 차단 | 브라우저 UI와 별개로 **DB RLS(`signal_moderators` + `is_moderator()`)** 가 비관리자·anon 의 접근을 차단합니다. (`supabase/admin_rls.sql`, 승인 후 실행) |
 
-### 연결된 공개 메타 (eco-signal 과 동일)
+### 연결된 공개 메타 (kr-signal 과 동일)
 - `supabase-url`: `https://aevucdwmfnqmxzpsnsfa.supabase.co`
 - `supabase-anon-key`: `sb_publishable_qSoPkOU-2WSMagEu2kFi5w_pqMGlw3M`
 - 게이트 하단 "연결 대상" 에서 다른 프로젝트의 **공개 URL·publishable 키**로 바꿀 수 있습니다(sessionStorage 에만 보관).
@@ -94,6 +94,19 @@
   7. `주요 지역` — **주요 지역(상단 지역 칩·전국 현황 바로가기) 편집·저장** → 일반 사이트(kr-signal)에 실시간 반영 (아래 3-1).
 - **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 7탭 바(390px에서는 탭 바를 가로로 스크롤), 모바일 390×844에서 가로 오버플로 0.
 
+### 실시간 공공 API 연동 상태 모니터 (읽기 전용 · 다크 옵스 콘솔)
+- **위치**: 로그인한 관리자 화면의 요약 카드 바로 아래 `#apiStatusPanel` (모든 탭에서 항상 표시 · `READ-ONLY` 태그).
+- **표시 행 3개** (서비스별 상태 도트 · 배지 · 엔드포인트 경로 · `HTTP 200` · 실측 응답시간 `ms` · 갱신 경과 `N초 전`):
+  1. `Worker 서버` — `GET /health`: 정상 / 지연 / 키 미설정 / 장애 · `울산 키 ON · 서울 키 ON` · TTL(20s / 서울 10s)
+  2. `울산 차량신호` — `GET /api/live/ulsan`: 정상 / 연동 지연(`stale`) · `활성 394곳 (전체 399)` · 기준 시각 · 수신 지연
+  3. `서울 보행신호 샘플` — `GET /api/live/seoul?itstId=20386` (`20386 망원역(연등)`): 실시간 보행신호 / 연동 지연 · 보행 상태·남은 초 · 기준 시각
+- **하단 헬스 체크 로그**: 메모리 내 최근 5줄 — `13:54:02 GET /api/live/ulsan → 200 (142ms) · 394 active` (새로고침/폴링마다 1줄씩 추가, 오래된 줄부터 자동 삭제).
+- **수동 새로고침**: `↻ 새로고침` 버튼 1개(진행 중 비활성).
+- **자동 갱신(한도 보호)**: `API_AUTO_MS = 60000`(60초 간격) · 탭이 숨겨지면 타이머·틱커 해제 및 요청 0(`visibilitychange`) · 복귀 시 60초 경과 시점 기준으로 재개 · 하루 자동 조회 상한 **서울 300회 · 울산 600회**(`localStorage kr_admin_api_calls_v1`, 도달 시 해당 자동 조회를 skip하고 로그·안내 표시, 수동 새로고침은 가능). 서울 T-Data 일 1,000회 한도와 울산 5,000회 한도를 공유 사용자 전체가 나눠 쓰므로 자동 호출을 상한으로 묶었습니다.
+- **읽기 전용**: Worker 공개 프록시에 `GET` 만 사용하며 신호 값·잠금·DB 를 바꾸는 조작은 없습니다. `service_role`·비밀 키는 여전히 0건입니다.
+- **보안**: Worker 상태 모니터는 **로그인(live) 이후에만** 시작하고, 로그아웃·세션 만료·게이트 진입 시 `stopApiMonitor()` 로 타이머를 해제합니다. 비로그인 게이트와 데모 미리보기에서는 Worker 요청 **0건**입니다.
+- **다크 옵스 콘솔 테마**: `#0B0F14` 배경 · `#11161D` 카드 · `1px` 헤어라인 `rgba(255,255,255,.08)` · `#E6EDF3` 텍스트 · `#22C55E` 정상 도트(미세 pulse) · `JetBrains Mono / ui-monospace` + `tabular-nums` 로 `ms`·교차로 수·TTL·갱신 시각·`HTTP 200` 표기. 로그인 게이트(`.gate-console` 상태줄 `kr-signal-admin / gate · rls: signal_moderators · LOCKED`)도 같은 톤으로 통일했습니다(외부 폰트·리소스 요청 0).
+
 ### 실시간(Realtime) — "연동 바로바로"
 - 관리자 권한 확인 후 `sb.channel(...).on('postgres_changes', …)` 로 `support_tickets` · `signal_comments` · `signal_reports` · `signal_edits` 4개 테이블을 구독합니다.
 - INSERT/UPDATE 수신 시 → 목록·요약 카드·섹션 부제·**신규 배지**·안읽음 점(다른 탭에 있을 때)이 즉시 갱신되고 **토스트**가 뜹니다. (예: "실시간 수신 · 새 문의 KR-…", "신고 누적으로 댓글이 숨겨졌어요", "실시간 수신 · 새 보정 … 이상값 의심")
@@ -112,7 +125,7 @@
 - **`↶ 되돌리기(Undo)`**: 추가/수정/삭제를 스택(최대 30)에 쌓아 두고 1탭으로 원상복구. 삭제 Undo는 `deletedAt`을 해제해 복구합니다. 버튼에 남은 단계 수 표시.
 - **`변경 이력 · 감사 로그`**: 추가·수정·삭제·복구·되돌리기 로그(최근 50건)를 **누가 · 언제(절대시각+상대시각) · 이전 값(이름·id·타입·초록/점멸/빨강·좌표·잠금·deletedAt)**과 함께 펼쳐 봅니다. AI가 제안해 관리자 확인을 거친 실행은 `AI 제안 → 관리자 확인 실행`으로 표기됩니다. 모든 변경은 토스트로도 안내합니다.
 - **저장 위치**: 지도 작업 공간(신호 목록 + 변경 이력)은 이 브라우저의 `localStorage`(`kr_admin_ws_v1_demo` / `kr_admin_ws_v1_live`)에 저장됩니다. **DB에는 신호 이름·좌표 테이블이 아직 없어**(schema.sql 참고) 지도 작업은 서버로 전송하지 않는 관리자 초안입니다. 되돌리기 스택은 새로고침 시 초기화됩니다.
-- 지도 조작: 드래그 이동(오프라인), `＋/－` 확대·축소, 홈 버튼(에코시티).
+- 지도 조작: 드래그 이동(오프라인), `＋/－` 확대·축소, 홈 버튼(기본 위치 · 전북 전주시 덕진구).
 
 ### 관리자 개인 작업 도우미 AI (무료 · 로컬)
 - 우측 도킹 드로어(≥1220px) / 오버레이 드로어(<1220px, 모바일은 배경 탭·Escape로 닫기), 플로팅 `작업 도우미` 버튼과 사이드바 `작업 도우미 AI`.
@@ -183,7 +196,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `supabase_realtime` publication 에 `site_settings` idempotent 추가(+ `replica identity full`) → 변경이 접속 중인 일반 사이트에 바로 전달
 - **관리자 콘솔 UI**: `data/index.json`(5자리 시군구 92곳) 검색으로 **추가**, 행마다 **↑ · ↓ 순서 이동 · ✕ 삭제**(마지막 1곳은 삭제 불가, 최대 12곳), **`저장 · 사이트에 반영`**(`site_settings` upsert, `onConflict: 'key'`), **`되돌리기`**(저장값으로 복원). 저장 전 변경은 `저장 전 변경이 있어요` 로 표시하고 저장 버튼이 활성화됩니다. 다른 관리자가 저장하면 Realtime 으로 목록이 즉시 바뀝니다(편집 중이면 덮어쓰지 않음).
 - **SQL 미실행/미연결일 때**: `site_settings` 가 없으면(PGRST205) `admin_team_and_regions.sql 을 실행하면…` 안내만 보여 주고 **기본 5개 도시**로 계속 동작합니다. 데모 미리보기에서는 로컬 저장만 하고 서버로 보내지 않습니다.
-- **일반 사이트(`web-apps/eco-signal/` → `homy-ppd/kr-signal`) 연동**: 앱 시작 시 `site_settings?key=eq.featured_regions` 를 한 번 읽어(성공하고 유효한 5자리 코드 배열일 때만) 상단 지역 칩·`전국 현황` 주요 지역 바로가기·검색 추천을 **실시간 갱신**합니다. SQL 미실행(404)이거나 값이 잘못되면 조용히 기본 5개 도시로 동작합니다.
+- **일반 사이트(`homy-ppd/kr-signal`) 연동**: 앱 시작 시 `site_settings?key=eq.featured_regions` 를 한 번 읽어(성공하고 유효한 5자리 코드 배열일 때만) 상단 지역 칩·`전국 현황` 주요 지역 바로가기·검색 추천을 **실시간 갱신**합니다. SQL 미실행(404)이거나 값이 잘못되면 조용히 기본 5개 도시로 동작합니다.
 
 ---
 

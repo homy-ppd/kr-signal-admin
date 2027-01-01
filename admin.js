@@ -49,6 +49,21 @@
   var ROLE_LABEL = { admin: '최고관리자', moderator: '부관리자', demo: '데모 미리보기' };
   var SITE_SETTINGS_KEY = 'featured_regions';
 
+  /* ── 실시간 공공 API 상태 모니터 (읽기 전용) ───────────────────────────────
+     · 로그인(live) 상태에서만 조회합니다. 게이트(비로그인)에서는 요청 0건.
+     · Worker(kr-signal-live-proxy) 공개 프록시의 GET 만 사용하며 쓰기·수정은 없습니다.
+     · 자동 갱신은 60초 간격, 탭이 숨겨지면 중단합니다(서울 T-Data 일 1,000회 한도 보호).
+     · 자동 조회는 하루 상한(서울 300 · 울산 600)을 넘으면 쉬고, 수동 새로고침은 사용자가 누를 때만 동작합니다. */
+  var API_BASE = 'https://kr-signal-live-proxy.p477645.workers.dev';
+  var API_AUTO_MS = 60000;
+  var API_SEOUL_ITST = '20386';
+  var API_SEOUL_LABEL = '20386 망원역(연등)';
+  var API_TIMEOUT_MS = 8000;
+  var API_LOG_MAX = 5;
+  var API_SEOUL_AUTO_CAP = 300;
+  var API_ULSAN_AUTO_CAP = 600;
+  var API_STORE_KEY = 'kr_admin_api_calls_v1';
+
   var CFG = { url: '', key: '', valid: false, hasLib: false };
 
   var State = {
@@ -68,7 +83,12 @@
     _prevSummary: null,
     promoted: false,
     team: { invites: [], moderators: [], loaded: false, loading: false, error: '', inviteError: '', busy: false },
-    regions: { codes: FEATURED_DEFAULT.slice(), saved: FEATURED_DEFAULT.slice(), loaded: false, loading: false, error: '', msg: '', busy: false, query: '', updatedAt: '', updatedBy: '', dirty: false }
+    regions: { codes: FEATURED_DEFAULT.slice(), saved: FEATURED_DEFAULT.slice(), loaded: false, loading: false, error: '', msg: '', busy: false, query: '', updatedAt: '', updatedBy: '', dirty: false },
+    api: {
+      running: false, gen: 0, timer: null, ticker: null, busy: false, pending: false,
+      data: { health: null, ulsan: null, seoul: null }, log: [], lastAt: 0, nextAt: 0,
+      calls: { day: '', seoul: 0, ulsan: 0 }, skip: { ulsan: false, seoul: false }
+    }
   };
 
   var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '' };
@@ -284,6 +304,7 @@
   function showGate(opts) {
     opts = opts || {};
     stopRealtime();
+    stopApiMonitor();
     clearSessionTimer();
     State.mode = 'gate';
     State.loading = false;
@@ -516,11 +537,14 @@
     /* 운영진·주요 지역은 탭을 열 때도 읽지만, 사이드바 숫자와 실시간 반영을 위해 로그인 직후 조용히 한 번 읽습니다. */
     loadTeamData(true);
     loadRegionsData(true);
+    /* 실시간 공공 API 상태 모니터 시작 — 로그인(live) 이후에만 Worker 를 조회합니다. */
+    startApiMonitor();
   }
 
   function enterDemo() {
     if (!DEMO_ALLOWED) return;
     stopRealtime();
+    stopApiMonitor();
     clearSessionTimer();
     State.mode = 'demo';
     State.user = null; State.role = 'demo';
@@ -606,7 +630,7 @@
     function tno(min, code) { return 'KR-' + ymdLocal(now - min * 60000) + '-' + code; }
 
     State.tickets = [
-      { ticket_no: tno(7, 'A7K2'), ticket_type: '신호 위치·누락', description: '에코시티 4차 상가 앞 횡단보도가 지도에 안 보여요. 어린이집 건너편이에요.', signal_id: '', region: '전북특별자치도 전주시 덕진구', status: 'open', created_at: ago(7) },
+      { ticket_no: tno(7, 'A7K2'), ticket_type: '신호 위치·누락', description: '전주 덕진구 4차 상가 앞 횡단보도가 지도에 안 보여요. 어린이집 건너편이에요.', signal_id: '', region: '전북특별자치도 전주시 덕진구', status: 'open', created_at: ago(7) },
       { ticket_no: tno(19, 'B3QX'), ticket_type: '시간 오차', description: '초록불이 24초쯤인데 앱에는 32초로 나와요. 두 번 쟀어요.', signal_id: 'cw-30200-91bd4e', region: '대전광역시 유성구', status: 'open', created_at: ago(19) },
       { ticket_no: tno(34, 'C9MD'), ticket_type: 'API 잠금 신호 오류', description: '울산 삼산로 실시간 신호가 5분째 「연동 지연」으로만 떠요.', signal_id: 'api-ulsan-demo-1', region: '울산광역시 남구', status: 'open', created_at: ago(34) },
       { ticket_no: tno(52, 'D2RF'), ticket_type: '댓글·악용 신고', description: '같은 사람이 같은 교차로에 광고성 글을 여러 번 올려요.', signal_id: 'sg-28237-77aa10', region: '인천광역시 남동구', status: 'in_review', created_at: ago(52) },
@@ -618,12 +642,12 @@
     ].map(normalizeTicket);
 
     State.comments = [
-      { comment_id: 101, signal_id: 'c-6435', author_id: 'demo-u-101', author_nick: '에코시티주민', body: '앱 만든 사람이 데이터 대충 넣은 듯 ㅋㅋ 믿지 마세요', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(12) },
+      { comment_id: 101, signal_id: 'c-6435', author_id: 'demo-u-101', author_nick: '전주덕진주민', body: '앱 만든 사람이 데이터 대충 넣은 듯 ㅋㅋ 믿지 마세요', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(12) },
       { comment_id: 102, signal_id: 'cw-30200-91bd4e', author_id: 'demo-u-102', author_nick: '테스트계정', body: '카톡 문의 주시면 빠르게 답장해요', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(26) },
       { comment_id: 103, signal_id: 'sg-11590-3c0f2a', author_id: 'demo-u-103', author_nick: '<svg/onload=__x1=1>', body: '<img src=x onerror="window.__xssComment=1"> 신호 이상', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(40) },
       { comment_id: 104, signal_id: 'cw-30200-91bd4e', author_id: 'demo-u-104', author_nick: '유성구러버', body: '유성구 이 교차로 빨강이 생각보다 길어요', moderation_status: 'visible', report_count: 1, created_at: ago(64) },
       { comment_id: 105, signal_id: 'sg-11590-3c0f2a', author_id: 'demo-u-105', author_nick: '동작구산책', body: '사당역 4번 출구 쪽 점멸이 6초 정도예요', moderation_status: 'visible', report_count: 0, created_at: ago(130) },
-      { comment_id: 106, signal_id: 'c-6435', author_id: 'demo-u-106', author_nick: '송천동주민', body: '에코시티 중앙공원 앞 초록 29초 찍었어요', moderation_status: 'visible', report_count: 0, created_at: ago(240) },
+      { comment_id: 106, signal_id: 'c-6435', author_id: 'demo-u-106', author_nick: '송천동주민', body: '전주 중앙공원 앞 초록 29초 찍었어요', moderation_status: 'visible', report_count: 0, created_at: ago(240) },
       { comment_id: 107, signal_id: 'cw-28185-2f7b1c', author_id: 'demo-u-107', author_nick: '광고봇', body: '부업으로 하루 20만원 버는 법 알려드려요', moderation_status: 'removed', report_count: 4, created_at: ago(1320) }
     ].map(normalizeComment);
 
@@ -646,7 +670,7 @@
 
     State.edits = [
       { edit_id: 510, signal_id: 'c-6435', green_sec: 28, warn_sec: 6, red_sec: 62, editor_nick: '송천동주민', note: '초록 12초 구간에서 측정', created_at: ago(3), confirmCount: 4 },
-      { edit_id: 509, signal_id: 's-132', green_sec: 31, warn_sec: 8, red_sec: 70, editor_nick: '에코시티러버', note: '', created_at: ago(9), confirmCount: 2 },
+      { edit_id: 509, signal_id: 's-132', green_sec: 31, warn_sec: 8, red_sec: 70, editor_nick: '전주신호러버', note: '', created_at: ago(9), confirmCount: 2 },
       { edit_id: 508, signal_id: 'cw-30200-91bd4e', green_sec: 25, warn_sec: 5, red_sec: 58, editor_nick: '유성구러버', note: '전광판 숫자 직접 입력', created_at: ago(16), confirmCount: 1 },
       { edit_id: 507, signal_id: 'sg-11590-3c0f2a', green_sec: 24, warn_sec: 6, red_sec: 58, editor_nick: '동작구산책', note: '', created_at: ago(27), confirmCount: 1 },
       { edit_id: 506, signal_id: 'cw-30200-91bd4e', green_sec: 5, warn_sec: 3, red_sec: 5, editor_nick: '테스트계정', note: '아무 값이나 넣어 봤어요', created_at: ago(41), confirmCount: 1 },
@@ -654,7 +678,7 @@
       { edit_id: 504, signal_id: 'sg-11590-3c0f2a', green_sec: 178, warn_sec: 60, red_sec: 295, editor_nick: '밤산책', note: '잘못 눌렀어요', created_at: ago(140), confirmCount: 1 },
       { edit_id: 503, signal_id: 'cw-30200-91bd4e', green_sec: 26, warn_sec: 5, red_sec: 59, editor_nick: '유성구러버', note: '', created_at: ago(264), confirmCount: 2 },
       { edit_id: 502, signal_id: 'sg-11590-3c0f2a', green_sec: 22, warn_sec: 5, red_sec: 55, editor_nick: '서울워커', note: '', created_at: ago(540), confirmCount: 3 },
-      { edit_id: 501, signal_id: 's-132', green_sec: 31, warn_sec: 8, red_sec: 70, editor_nick: '에코시티러버', note: '', created_at: ago(1560), confirmCount: 2 }
+      { edit_id: 501, signal_id: 's-132', green_sec: 31, warn_sec: 8, red_sec: 70, editor_nick: '전주신호러버', note: '', created_at: ago(1560), confirmCount: 2 }
     ].map(normalizeEdit);
 
     State.statesById = {};
@@ -979,6 +1003,7 @@
     renderSecBar();
     renderActivePanel();
     renderLoadBanner();
+    if (State.mode === 'live') renderApiPanel(); else { var ap = $('apiStatusPanel'); if (ap) ap.hidden = true; }
     updateAI();
   }
 
@@ -1428,13 +1453,13 @@
   function seedSignals() {
     var now = new Date().toISOString();
     return [
-      { id: 'c-6435', name: '에코시티 중앙공원 앞', type: 'crosswalk', lat: 35.8756, lng: 127.1306, green: 28, warn: 6, red: 62, locked: false, source: 'demo', updatedAt: now },
-      { id: 's-132', name: '에코시티 4차 상가 교차로', type: 'signal', lat: 35.8739, lng: 127.1332, green: 31, warn: 8, red: 70, locked: false, source: 'demo', updatedAt: now },
+      { id: 'c-6435', name: '전주 중앙공원 앞', type: 'crosswalk', lat: 35.8756, lng: 127.1306, green: 28, warn: 6, red: 62, locked: false, source: 'demo', updatedAt: now },
+      { id: 's-132', name: '전주 4차 상가 교차로', type: 'signal', lat: 35.8739, lng: 127.1332, green: 31, warn: 8, red: 70, locked: false, source: 'demo', updatedAt: now },
       { id: 'cw-35111-0d4e77', name: '세병공원 남쪽 횡단보도', type: 'crosswalk', lat: 35.8801, lng: 127.1268, green: 26, warn: 6, red: 58, locked: false, source: 'demo', updatedAt: now },
       { id: 'sg-35111-5b1c22', name: '송천동 주민센터 사거리', type: 'signal', lat: 35.8721, lng: 127.1259, green: 33, warn: 8, red: 74, locked: false, source: 'demo', updatedAt: now },
-      { id: 'o-c_8093722267', name: '에코시티 6차 상가 앞', type: 'osm', lat: 35.8778, lng: 127.1359, green: 24, warn: 6, red: 55, locked: false, source: 'demo', updatedAt: now },
+      { id: 'o-c_8093722267', name: '전주 6차 상가 앞', type: 'osm', lat: 35.8778, lng: 127.1359, green: 24, warn: 6, red: 55, locked: false, source: 'demo', updatedAt: now },
       { id: 'cw-35111-9a2f10', name: '덕진구청 앞 횡단보도', type: 'crosswalk', lat: 35.8712, lng: 127.1373, green: 30, warn: 7, red: 66, locked: false, source: 'demo', updatedAt: now },
-      { id: 'cw-35111-8f2a9c', name: '에코시티 어린이집 건너편', type: 'crosswalk', lat: 35.8790, lng: 127.1235, green: 22, warn: 5, red: 52, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-35111-8f2a9c', name: '전주 어린이집 건너편', type: 'crosswalk', lat: 35.8790, lng: 127.1235, green: 22, warn: 5, red: 52, locked: false, source: 'demo', updatedAt: now },
       { id: 'cw-30200-91bd4e', name: '대전 유성구 봉명동 교차로', type: 'crosswalk', lat: 36.3554, lng: 127.3445, green: 25, warn: 5, red: 58, locked: false, source: 'demo', updatedAt: now },
       { id: 'api-ulsan-demo-1', name: '울산 삼산로 실시간 신호(데모)', type: 'signal', lat: 35.5384, lng: 129.3114, green: 28, warn: 6, red: 62, locked: true, source: 'api', updatedAt: now },
       { id: 'sg-11590-3c0f2a', name: '사당역 4번 출구 신호등', type: 'signal', lat: 37.4765, lng: 126.9816, green: 24, warn: 6, red: 58, locked: false, source: 'demo', updatedAt: now },
@@ -3052,6 +3077,368 @@
     renderAll();
   }
 
+  /* ══════════════════════════ 실시간 공공 API 상태 모니터 (읽기 전용) ══════════════════════════ */
+  function apiLoadCalls() {
+    var a = State.api.calls;
+    var today = ymdLocal(Date.now());
+    if (a.day === today) return a;
+    var out = { day: today, seoul: 0, ulsan: 0 };
+    try {
+      var raw = localStorage.getItem(API_STORE_KEY);
+      if (raw) {
+        var j = JSON.parse(raw);
+        if (j && j.day === today) { out.seoul = Math.max(0, Number(j.seoul) || 0); out.ulsan = Math.max(0, Number(j.ulsan) || 0); }
+      }
+    } catch (e) { /* 저장소를 못 읽으면 이번 세션 기준으로만 셉니다 */ }
+    State.api.calls = out;
+    return out;
+  }
+  function apiSaveCalls() {
+    try { localStorage.setItem(API_STORE_KEY, JSON.stringify(State.api.calls)); } catch (e) {}
+  }
+  function apiCountCall(kind) {
+    var c = apiLoadCalls();
+    c[kind] = (c[kind] || 0) + 1;
+    apiSaveCalls();
+  }
+  function apiCapReached(kind, manual) {
+    if (manual) return false;
+    var c = apiLoadCalls();
+    if (kind === 'seoul') return c.seoul >= API_SEOUL_AUTO_CAP;
+    if (kind === 'ulsan') return c.ulsan >= API_ULSAN_AUTO_CAP;
+    return false;
+  }
+  function apiHms(ts) {
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return '--:--:--';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function apiAgo(ms) {
+    var s = Math.max(0, Math.round(Number(ms) / 1000) || 0);
+    if (s < 60) return s + '초';
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + '분 ' + (s % 60) + '초';
+    return Math.floor(m / 60) + '시간 ' + (m % 60) + '분';
+  }
+  function apiFetchJson(path) {
+    return new Promise(function (resolve) {
+      var t0 = (window.performance && window.performance.now) ? window.performance.now() : Date.now();
+      var ctrl = null;
+      try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
+      var timer = null, done = false;
+      function nowMs() { return (window.performance && window.performance.now) ? window.performance.now() : Date.now(); }
+      function finish(res) {
+        if (done) return; done = true;
+        if (timer) clearTimeout(timer);
+        res.ms = Math.max(1, Math.round(nowMs() - t0));
+        resolve(res);
+      }
+      timer = setTimeout(function () {
+        try { if (ctrl) ctrl.abort(); } catch (e) {}
+        finish({ ok: false, status: 0, json: null, error: 'timeout' });
+      }, API_TIMEOUT_MS);
+      try {
+        fetch(API_BASE + path, {
+          method: 'GET', cache: 'no-store', headers: { 'Accept': 'application/json' },
+          signal: ctrl ? ctrl.signal : undefined
+        }).then(function (r) {
+          return r.text().then(function (txt) {
+            var json = null;
+            try { json = JSON.parse(txt); } catch (e) { json = null; }
+            finish({ ok: !!r.ok && !!json && json.ok !== false, status: r.status, json: json });
+          });
+        }).catch(function (err) {
+          finish({ ok: false, status: 0, json: null, error: (err && err.name === 'AbortError') ? 'timeout' : 'network' });
+        });
+      } catch (e) {
+        finish({ ok: false, status: 0, json: null, error: 'network' });
+      }
+    });
+  }
+  function apiFindPed(json) {
+    if (!json || !json.dirs) return null;
+    var order = Array.isArray(json.directionOrder) ? json.directionOrder : Object.keys(json.dirs);
+    for (var i = 0; i < order.length; i++) {
+      var k = order[i];
+      var cell = json.dirs[k];
+      if (cell && cell.ped) {
+        var st = String(cell.ped.state || '');
+        var labels = json.stateLabels || {};
+        var rem = cell.ped.remMs;
+        return {
+          dir: k,
+          label: (json.directionLabels && json.directionLabels[k]) || k,
+          state: st,
+          stateLabel: labels[st] || st || '—',
+          remMs: (rem == null || !isFinite(Number(rem))) ? null : Number(rem)
+        };
+      }
+    }
+    return null;
+  }
+  function apiPedText(json) {
+    var p = apiFindPed(json);
+    if (!p) return '보행신호 값 없음';
+    if (p.remMs == null) return p.label + ' 보행 ' + p.stateLabel + ' · 남은 시간 없음';
+    return p.label + ' 보행 ' + p.stateLabel + ' · ' + Math.max(0, Math.ceil(p.remMs / 1000)) + '초';
+  }
+  function apiKindSub(kind, j) {
+    if (kind === 'health') {
+      var us = j.ulsanKeyConfigured ? 'ON' : 'OFF', ss = j.seoulKeyConfigured ? 'ON' : 'OFF';
+      var cfg = j.config || {};
+      return '울산 키 ' + us + ' · 서울 키 ' + ss + (cfg.liveTtlSec != null ? ' · TTL ' + cfg.liveTtlSec + 's / 서울 ' + cfg.seoulLiveTtlSec + 's' : '');
+    }
+    if (kind === 'ulsan') {
+      var act = j.activeCount != null ? j.activeCount : '—';
+      var total = j.count != null ? ' (전체 ' + j.count + ')' : '';
+      var reg = typeof j.regDt === 'string' && j.regDt.length >= 19 ? j.regDt.slice(11, 19) : (j.refreshedAt ? apiHms(j.refreshedAt) : '—');
+      var age = j.ageMs != null ? ' · 수신 지연 ' + Math.max(0, Math.round(Number(j.ageMs) / 1000)) + '초' : '';
+      return '활성 ' + act + '곳' + total + ' · 기준 ' + reg + age;
+    }
+    var t = j.trsmLocal && String(j.trsmLocal).length >= 19 ? String(j.trsmLocal).slice(11, 19) : '—';
+    return API_SEOUL_LABEL + ' · ' + apiPedText(j) + ' · 기준 ' + t;
+  }
+  function apiRowModel(kind) {
+    var api = State.api;
+    var r = api.data[kind] || null;
+    var j = r ? (r.json || (r.last && r.last.json)) : null;
+    var name = kind === 'health' ? 'Worker 서버' : kind === 'ulsan' ? '울산 차량신호' : '서울 보행신호 샘플';
+    var path = kind === 'health' ? '/health' : kind === 'ulsan' ? '/api/live/ulsan' : ('/api/live/seoul?itstId=' + API_SEOUL_ITST);
+    var out = { kind: kind, name: name, path: path, state: 'idle', badge: '대기', sub: '', http: 'HTTP —', ms: null, since: 0, note: '' };
+    if (!r) {
+      if (api.pending) { out.state = 'loading'; out.badge = '확인 중'; out.sub = '공공 API 프록시에 상태를 요청하고 있어요…'; }
+      else out.sub = '아직 확인하지 않았어요';
+      return out;
+    }
+    out.ms = r.ms != null ? r.ms : null;
+    out.since = r.at || 0;
+    out.http = r.status ? ('HTTP ' + r.status) : 'HTTP —';
+    if (api.skip && api.skip[kind]) out.note = ' · 일일 자동 조회 한도 도달(수동 새로고침 가능)';
+    if (!r.ok || !j || j.ok === false) {
+      out.state = 'err';
+      out.badge = (r.status === 401 || r.status === 403) ? '인증 오류' : '장애';
+      var why = r.error === 'timeout' ? '시간 초과(' + Math.round(API_TIMEOUT_MS / 1000) + '초)' : (r.status ? 'HTTP ' + r.status + ' 요청 실패' : '네트워크 오류');
+      var lastJ = (r.last && r.last.json) ? r.last.json : null;
+      out.sub = why + (lastJ ? ' · 마지막 정상 값: ' + apiKindSub(kind, lastJ) : '');
+      return out;
+    }
+    out.sub = apiKindSub(kind, j);
+    if (kind === 'health') {
+      if (!j.ulsanKeyConfigured && !j.seoulKeyConfigured) { out.state = 'warn'; out.badge = '키 미설정'; }
+      else if (r.ms > 1500) { out.state = 'warn'; out.badge = '지연'; }
+      else { out.state = 'ok'; out.badge = '정상'; }
+    } else if (kind === 'ulsan') {
+      if (j.stale) { out.state = 'warn'; out.badge = '연동 지연'; }
+      else { out.state = 'ok'; out.badge = '정상'; }
+    } else {
+      if (j.stale) { out.state = 'warn'; out.badge = '연동 지연'; }
+      else { out.state = 'ok'; out.badge = '실시간 보행신호'; }
+    }
+    return out;
+  }
+  function buildApiRow(kind) {
+    var m = apiRowModel(kind);
+    var ageKids = m.since ? [el('span', { class: 'ops-age', text: apiAgo(Date.now() - m.since) + ' 전', dataset: { since: String(m.since) } })] : [el('span', { class: 'ops-age', text: '—' })];
+    return el('div', { class: 'ops-row', dataset: { kind: kind, state: m.state } }, [
+      el('span', { class: 'ops-dot', attrs: { 'aria-hidden': 'true' } }),
+      el('div', { class: 'ops-main' }, [
+        el('div', { class: 'ops-line1' }, [
+          el('b', { class: 'ops-name', text: m.name }),
+          el('span', { class: 'ops-badge', text: m.badge }),
+          el('code', { class: 'ops-path', text: m.path })
+        ]),
+        el('div', { class: 'ops-sub', text: m.sub + (m.note || '') })
+      ]),
+      el('div', { class: 'ops-metrics' }, [
+        el('span', { class: 'ops-http', text: m.http }),
+        el('span', { class: 'ops-ms', text: m.ms != null ? (fmtNum(m.ms) + ' ms') : '— ms' }),
+        ageKids[0]
+      ])
+    ]);
+  }
+  function appendApiLog(at, state, text) {
+    State.api.log.push({ at: at, state: state, text: text });
+    while (State.api.log.length > API_LOG_MAX) State.api.log.shift();
+  }
+  function apiLogLine(kind, path, r) {
+    var j = r.json;
+    var code = r.status ? String(r.status) : 'ERR';
+    var ms = r.ms != null ? (' (' + r.ms + 'ms)') : '';
+    var state = (r.ok && j && j.ok !== false) ? 'ok' : 'err';
+    var tail = '';
+    if (state === 'ok') {
+      if (kind === 'health') tail = ' · ulsan:' + (j.ulsanKeyConfigured ? 'on' : 'off') + ' seoul:' + (j.seoulKeyConfigured ? 'on' : 'off');
+      else if (kind === 'ulsan') { tail = ' · ' + (j.activeCount != null ? j.activeCount : '?') + ' active' + (j.stale ? ' · stale' : ''); if (j.stale) state = 'warn'; }
+      else if (kind === 'seoul') { tail = ' · ' + apiPedText(j).replace(/ · /g, ' ') + (j.stale ? ' · stale' : ''); if (j.stale) state = 'warn'; }
+    } else if (r.error) {
+      tail = ' · ' + (r.error === 'timeout' ? 'timeout' : r.error === 'network' ? 'network error' : r.error);
+    }
+    return { state: state, text: apiHms(r.at || Date.now()) + ' GET ' + path + ' → ' + code + ms + tail };
+  }
+  function updateApiAges() {
+    var api = State.api;
+    var now = Date.now();
+    Array.prototype.forEach.call(document.querySelectorAll('#apiStatusPanel [data-since]'), function (n) {
+      var t = Number(n.getAttribute('data-since')) || 0;
+      n.textContent = t ? (apiAgo(now - t) + ' 전') : '—';
+    });
+    var up = $('apiUpdatedAt');
+    if (up) up.textContent = api.lastAt ? ('마지막 갱신 ' + apiHms(api.lastAt) + ' · ' + apiAgo(now - api.lastAt) + ' 전') : '갱신 —';
+    var nx = $('apiNextIn');
+    if (nx) {
+      if (State.mode !== 'live' || !api.running) nx.textContent = '';
+      else if (document.visibilityState === 'hidden') nx.textContent = '숨김 · 자동 갱신 중지';
+      else if (api.nextAt) nx.textContent = '다음 자동 갱신 ' + Math.max(0, Math.ceil((api.nextAt - now) / 1000)) + '초 후';
+      else nx.textContent = '';
+    }
+  }
+  function renderApiPanel() {
+    var panel = $('apiStatusPanel'); if (!panel) return;
+    if (State.mode !== 'live') { panel.hidden = true; return; }
+    panel.hidden = false;
+    var api = State.api;
+    var rows = $('apiRows');
+    if (rows) {
+      rows.textContent = '';
+      ['health', 'ulsan', 'seoul'].forEach(function (kind) { rows.appendChild(buildApiRow(kind)); });
+    }
+    var states = ['health', 'ulsan', 'seoul'].map(function (k) { return apiRowModel(k).state; });
+    var overall = 'ok';
+    if (states.indexOf('loading') >= 0) overall = 'loading';
+    if (states.indexOf('warn') >= 0) overall = 'warn';
+    if (api.skip && (api.skip.seoul || api.skip.ulsan)) overall = 'warn';
+    if (states.indexOf('err') >= 0) overall = 'err';
+    if (!api.lastAt && api.busy) overall = 'loading';
+    var dot = $('apiOverallDot'); if (dot) dot.setAttribute('data-state', overall);
+    var log = $('apiLog');
+    if (log) {
+      log.textContent = '';
+      if (!api.log.length) {
+        log.appendChild(el('li', { class: 'ops-log-line idle', text: '헬스 체크 기록을 기다리고 있어요…' }));
+      } else {
+        api.log.forEach(function (entry) {
+          log.appendChild(el('li', { class: 'ops-log-line ' + (entry.state || 'ok'), text: entry.text }));
+        });
+      }
+    }
+    var btn = $('apiRefreshBtn');
+    if (btn) { btn.disabled = !!api.busy; btn.textContent = api.busy ? '확인 중…' : '↻ 새로고침'; }
+    updateApiAges();
+  }
+  async function apiRefresh(manual, opts) {
+    opts = opts || {};
+    if (State.mode !== 'live') return;
+    var api = State.api;
+    if (api.busy) return;
+    api.busy = true;
+    api.pending = true;
+    api.skip = { ulsan: false, seoul: false };
+    var gen = api.gen;
+    renderApiPanel();
+    var targets = [
+      { kind: 'health', path: '/health' },
+      { kind: 'ulsan', path: '/api/live/ulsan' },
+      { kind: 'seoul', path: '/api/live/seoul?itstId=' + API_SEOUL_ITST }
+    ];
+    var jobs = targets.map(function (t) {
+      if (t.kind !== 'health') {
+        if (apiCapReached(t.kind, manual)) { api.skip[t.kind] = true; return Promise.resolve({ skipped: true }); }
+        apiCountCall(t.kind);
+      }
+      return apiFetchJson(t.path);
+    });
+    var results = await Promise.all(jobs);
+    if (State.mode !== 'live' || api.gen !== gen) { api.busy = false; api.pending = false; return; }
+    var at = Date.now();
+    var anyErr = false, anyWarn = false;
+    for (var i = 0; i < targets.length; i++) {
+      var t = targets[i], r = results[i];
+      if (r && r.skipped) {
+        appendApiLog(at, 'skip', apiHms(at) + ' GET ' + t.path + ' → skip · 일일 자동 조회 한도 ' + (t.kind === 'seoul' ? API_SEOUL_AUTO_CAP : API_ULSAN_AUTO_CAP));
+        anyWarn = true;
+        continue;
+      }
+      r.at = at;
+      var prev = api.data[t.kind];
+      if (!r.ok || !r.json || r.json.ok === false) {
+        r.last = (prev && prev.ok) ? prev : (prev && prev.last ? prev.last : null);
+      }
+      api.data[t.kind] = r;
+      var lg = apiLogLine(t.kind, t.path, r);
+      if (lg.state === 'err') anyErr = true;
+      if (lg.state === 'warn') anyWarn = true;
+      appendApiLog(at, lg.state, lg.text);
+    }
+    api.lastAt = at;
+    api.pending = false;
+    api.busy = false;
+    apiSchedule(API_AUTO_MS);
+    renderApiPanel();
+    if (manual && !opts.silent) {
+      if (anyErr) toast('실시간 API 상태 확인 중 일부가 실패했어요', 'warn');
+      else if (anyWarn) toast('실시간 API 상태를 확인했어요 · 일부 지연', 'info');
+      else toast('실시간 API 상태를 확인했어요', 'ok');
+    }
+  }
+  function apiClearTimers() {
+    var api = State.api;
+    if (api.timer) { clearTimeout(api.timer); api.timer = null; }
+    if (api.ticker) { clearInterval(api.ticker); api.ticker = null; }
+  }
+  function apiSchedule(delayMs) {
+    var api = State.api;
+    if (api.timer) { clearTimeout(api.timer); api.timer = null; }
+    if (State.mode !== 'live' || !api.running || document.visibilityState === 'hidden') { api.nextAt = 0; return; }
+    var wait = Math.max(1000, typeof delayMs === 'number' ? delayMs : API_AUTO_MS);
+    api.nextAt = Date.now() + wait;
+    api.timer = setTimeout(function () {
+      api.timer = null;
+      if (State.mode !== 'live' || !api.running || document.visibilityState === 'hidden') { api.nextAt = 0; return; }
+      apiRefresh(false);
+    }, wait);
+  }
+  function apiStartTicker() {
+    var api = State.api;
+    if (api.ticker) clearInterval(api.ticker);
+    api.ticker = setInterval(function () {
+      if (State.mode !== 'live' || !api.running || document.visibilityState === 'hidden') return;
+      updateApiAges();
+    }, 1000);
+  }
+  function startApiMonitor() {
+    var api = State.api;
+    api.running = true;
+    api.gen = (api.gen || 0) + 1;
+    api.log = [];
+    apiLoadCalls();
+    apiStartTicker();
+    apiRefresh(false);
+  }
+  function stopApiMonitor() {
+    var api = State.api;
+    api.running = false;
+    api.gen = (api.gen || 0) + 1;
+    api.busy = false;
+    api.pending = false;
+    api.nextAt = 0;
+    apiClearTimers();
+    var panel = $('apiStatusPanel');
+    if (panel) panel.hidden = true;
+  }
+  function apiOnVisibility() {
+    var api = State.api;
+    if (State.mode !== 'live' || !api.running) return;
+    if (document.visibilityState === 'hidden') {
+      apiClearTimers(); api.nextAt = 0; updateApiAges();
+    } else {
+      apiStartTicker();
+      var since = api.lastAt ? (Date.now() - api.lastAt) : Infinity;
+      if (since >= API_AUTO_MS) apiRefresh(false);
+      else apiSchedule(API_AUTO_MS - since);
+      updateApiAges();
+    }
+  }
+
   /* ══════════════════════════ 새로고침 · 시뮬레이션 ══════════════════════════ */
   async function onRefresh() {
     if (State.mode === 'demo') { renderAll(); toast('데모 화면을 새로 고쳤어요', 'info'); return; }
@@ -3060,6 +3447,7 @@
     await loadLiveData(false);
     if (State.tab === 'team') loadTeamData(true);
     if (State.tab === 'regions') loadRegionsData(true);
+    apiRefresh(true, { silent: true });
     if (!State.loadError) toast('최신 데이터를 다시 불러왔어요', 'ok');
     if (!State.channel) subscribeRealtime();
   }
@@ -3097,6 +3485,7 @@
       btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-tab')); });
     });
     $('refreshBtn').addEventListener('click', onRefresh);
+    $('apiRefreshBtn').addEventListener('click', function () { apiRefresh(true); });
     $('simBtn').addEventListener('click', simulateIncomingTicket);
     $('signOutBtn').addEventListener('click', onLogoutClick);
     $('exitBtnM').addEventListener('click', onLogoutClick);
@@ -3170,7 +3559,9 @@
       if (e.key === 'Escape' && AI.open) closeAI();
     });
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && State.mode === 'live') checkSessionAlive();
+      if (State.mode !== 'live') return;
+      if (document.visibilityState === 'visible') checkSessionAlive();
+      apiOnVisibility();
     });
     window.addEventListener('hashchange', function () {
       if (location.hash === '#demo' && DEMO_ALLOWED && State.mode === 'gate') enterDemo();
@@ -3209,6 +3600,15 @@
   /* 테스트·디버그용 최소 노출 (읽기 전용 아님 — 상태 확인용) */
   window.__krAdmin = {
     state: State,
-    flags: { ENABLE_DEMO_PREVIEW: ENABLE_DEMO_PREVIEW, DEMO_ALLOWED: DEMO_ALLOWED, IS_LOCAL_HOST: IS_LOCAL_HOST }
+    flags: { ENABLE_DEMO_PREVIEW: ENABLE_DEMO_PREVIEW, DEMO_ALLOWED: DEMO_ALLOWED, IS_LOCAL_HOST: IS_LOCAL_HOST },
+    api: {
+      state: State.api,
+      refresh: function (manual) { return apiRefresh(!!manual); },
+      base: API_BASE,
+      autoMs: API_AUTO_MS,
+      seoulItst: API_SEOUL_ITST,
+      seoulCap: API_SEOUL_AUTO_CAP,
+      ulsanCap: API_ULSAN_AUTO_CAP
+    }
   };
 })();
