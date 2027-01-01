@@ -3,7 +3,7 @@
 박대원 님이 들어 주신 피드백·수정사항·신고를 **바로바로(실시간)** 확인하고 처리하는 운영 콘솔입니다.
 기존 일반 사이트(`homy-ppd/kr-signal`)와는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
 
-- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` 2종(★ 모두 미실행·승인 대기)
+- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` · `supabase/allow_calibration_delete.sql` 3종(★ 모두 미실행·승인 대기)
 - 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
 - 라이브: `https://homy-ppd.github.io/kr-signal-admin/` — GitHub Pages(`.github/workflows/pages.yml`). 배포 빌드에서 `ENABLE_DEMO_PREVIEW = false`(프로덕션)로 바꾸고 `KAKAO_JS_KEY`는 `workflow_dispatch` 입력·저장소 secret/variable 로만 주입합니다(저장소에는 자리표시자만).
 
@@ -127,9 +127,12 @@
 - **저장 위치**: 지도 작업 공간(신호 목록 + 변경 이력)은 이 브라우저의 `localStorage`(`kr_admin_ws_v1_demo` / `kr_admin_ws_v1_live`)에 저장됩니다. **DB에는 신호 이름·좌표 테이블이 아직 없어**(schema.sql 참고) 지도 작업은 서버로 전송하지 않는 관리자 초안입니다. 되돌리기 스택은 새로고침 시 초기화됩니다.
 - 지도 조작: 드래그 이동(오프라인), `＋/－` 확대·축소, 홈 버튼(기본 위치 · 전북 전주시 덕진구).
 
-### 관리자 개인 작업 도우미 AI (무료 · 로컬)
+### 관리자 작업 도우미 AI (Cloudflare Workers AI 무료 + 로컬 규칙 폴백)
 - 우측 도킹 드로어(≥1220px) / 오버레이 드로어(<1220px, 모바일은 배경 탭·Escape로 닫기), 플로팅 `작업 도우미` 버튼과 사이드바 `작업 도우미 AI`.
-- **외부 API 호출 0회 · API 비용 0원**: 현재 상태(실데이터/데모, 문의·댓글·보정·신호·되돌리기 스택)를 컨텍스트로 사용하는 로컬 규칙 기반 어시스턴트입니다.
+- **로그인(live) 상태의 자유 질문 = 진짜 AI**: `POST https://kr-signal-live-proxy.p477645.workers.dev/api/ai/admin` 로 Supabase 세션 토큰(`Authorization: Bearer <access_token>`)과 대시보드 요약 컨텍스트(현재 수치·문의/신고 제목·API 상태 JSON, 최대 6,000자), 최근 6턴(12메시지) history 를 보내 **Cloudflare Workers AI**(`@cf/meta/llama-3.1-8b-instruct` · `max_tokens: 512` · 추가 키 0개 · 0원) 답변을 받습니다.
+- 답변 배지: 진짜 AI 답변은 **`Workers AI`**, 데모·로컬 규칙 답변은 **`오프라인 규칙 폴백`**. Worker 가 아직 `env.AI` 미연결(`503 AI_BINDING_MISSING`)이거나 오류·네트워크 문제면 기존 로컬 규칙 도우미로 매끄럽게 폴백하고 **`Workers AI 연결 대기 중 · 임시 규칙 응답`** 이라고 정직하게 표시합니다.
+- Worker 는 **관리자 JWT 검증**(`Authorization: Bearer` 없으면 401, Supabase `is_moderator` RPC 가 `true` 가 아니면 403)을 통과한 관리자만 호출할 수 있어 비로그인·일반 사용자가 AI 쿼터를 쓸 수 없습니다. AI 는 조언 텍스트만 돌려주고 어떤 쓰기 작업도 직접 실행하지 않습니다(시스템 프롬프트: 한국어 간결 · 데이터 근거 없는 추측 금지 · 쓰기 작업은 제안만).
+- 빠른 칩 4개는 로컬 규칙으로 즉시 계산하고, 자유 질문은 live 에서 Workers AI 로 보냅니다(데모 미리보기는 항상 로컬 규칙).
 - 빠른 칩 4개 + 자유 질문(키워드 매칭):
   1. **`미처리 요약`** — 검토 대기 댓글·미처리 문의·이상값 건수와 우선순위(① 댓글→② 오래된 문의→③ 이상값) 브리핑 + 바로가기 칩.
   2. **`이상값 점검`** — 범위를 벗어난 보정 즉시 추출(닉네임·신호·값·사유).
@@ -137,6 +140,11 @@
   4. **`최근 변경 되돌리기 안내`** — 되돌리기 스택 요약 + `되돌리기 제안 (N)`·`지도 탭 열기`·`변경 이력 보기` 칩.
 - **AI 쓰기 안전장치(제안 → 관리자 확인 모달 → 실행)**: 작업 도우미 AI는 어떤 상태도 직접 바꾸지 않습니다. `되돌리기 제안 (N)`을 누르면 **확인 모달**(대상·내용·되돌리면 이전 값·감사 로그 안내)만 뜨고 아무것도 바뀌지 않습니다. 모달의 **`확인 후 실행`**을 눌러야 `undoLast({ viaAI: true, confirmed: true })`가 실행되며, `확인` 없이 AI 경로로 호출하면 코드가 거부합니다. 실행 결과는 감사 로그에 `되돌리기 · AI 제안 → 관리자 확인 실행`(누가·언제·이전 값)으로 기록됩니다. `취소`/배경 클릭/Escape는 상태 변화 없이 닫힙니다. (지도 도구 모음의 Undo는 관리자가 직접 누르는 버튼이라 바로 실행됩니다.) `신호등 추가` 칩은 추가 입력 폼을 여는 이동 동작일 뿐 저장하지 않습니다(저장은 관리자가 [신호 추가]를 눌러야 적용).
 - 모든 응답은 즉시 재계산되어 실시간 변경·되돌리기 결과가 다음 답변에 반영됩니다.
+
+### 보정 삭제 (최근 보정 · 지도·신호 상세 · reset 감사 로그)
+- 「최근 보정」 탭의 각 보정 항목에 위험 스타일 **`삭제`** 버튼, 지도·신호 상세의 `공유 보정값` 박스에 **`보정 삭제`** 버튼. 클릭하면 **2단계 확인 모달**(신호 ID·지역·기존 초록/점멸/빨강 값 + "원본 기본값으로 돌아가며 감사 로그에 남습니다")이 먼저 뜨고, `확인 후 실행 (보정 삭제)`를 눌러야 적용됩니다.
+- 삭제 성공 시 목록·요약 카드(`오늘 보정 수`)·이상값 경고가 **즉시 갱신**되고 토스트로 안내합니다. `signal_edits` 는 **append-only 감사 로그**: 기록을 지우지 않고 삭제된 보정의 과거 기록은 `삭제됨` 배지로 보존하며, `note` 가 `[보정 삭제] 원본 기본값 복원 · 관리자 삭제` 인 감사 로그 1줄이 추가됩니다.
+- 실제 삭제는 `supabase/allow_calibration_delete.sql` 의 관리자 RPC `admin_delete_calibration(p_signal_id)` 가 `signal_states` 행을 삭제하고 같은 트랜잭션에서 `signal_edits` 감사 로그를 남깁니다. **SQL 미적용**(`PGRST202` · `42501` · `403`)이면 "보정 삭제 SQL 적용 후 사용할 수 있어요" 라고 정직하게 안내하고 상태를 바꾸지 않습니다.
 
 ---
 
@@ -200,10 +208,20 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 
 ---
 
+## 3-2. 보정 삭제 권한 · 감사 로그 RPC — `supabase/allow_calibration_delete.sql` (★ 미실행 · 승인 대기)
+
+`admin_rls.sql` → (`admin_team_and_regions.sql`) 다음 순서로 실행합니다(여러 번 실행해도 안전·idempotent). **아직 실행하지 않았습니다** — 박대원 님 승인 후 SQL Editor 에서 실행해 주세요.
+
+- 기존 `schema.sql` 의 `signal_states` 에는 SELECT/INSERT/UPDATE 정책만 있고 관리자 DELETE 정책·권한이 없어 이 파일로 준비했습니다.
+- 내용: ① `public.is_moderator()`·테이블 존재 확인(없으면 안내 후 중단) ② `signal_states_moderator_delete` DELETE 정책(`using (public.is_moderator())`) + `grant delete on public.signal_states to authenticated` ③ RPC `public.admin_delete_calibration(p_signal_id text)` — `security definer`, 내부에서 `auth.uid()`·`is_moderator()` 재검사, `signal_states` 행 삭제 + `signal_edits` 에 `[보정 삭제] 원본 기본값 복원 · 관리자 삭제` 감사 로그 1줄 삽입(실패 시 전체 롤백), `anon` 실행 불가 · `authenticated` 만 실행.
+- 실행 전에는 UI 에서 삭제를 시도하면 `PGRST202`(RPC 없음)·`42501`(권한 없음) → "보정 삭제 SQL 적용 후 사용할 수 있어요" 안내가 뜨고 아무것도 바뀌지 않습니다(테스트로 검증).
+
+---
+
 ## 4. 검증 결과 (Playwright · Chromium headless)
 
 - 스크립트
-  - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 기존 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드): **337 passed / 0 failed** (`verify_report.json`)
+  - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드 + AI 업그레이드·보정 삭제): **384 passed / 0 failed** (`verify_report.json`)
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
   - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0): **69 passed / 0 failed** (`live_report.json`)
 - 스크린샷
@@ -212,10 +230,10 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `/workspace/browser/kr-admin-api-status-desktop.png` — 1280×900, 라이브 로그인 게이트(다크 옵스 콘솔)
   - `/workspace/browser/kr-admin-api-status-panel.png` — 1280×900, 로그인 후 실시간 공공 API 상태판(Worker 목업 정상 3줄 로그)
 - 커버 범위
-  - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성.
-  - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내)** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
+  - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성 + **AI 업그레이드 정적 점검**(`POST /api/ai/admin` · Bearer 토큰 · 배지 3종 · 정직 폴백 · 컨텍스트 6,000자 · history 12메시지 · live 전용 호출 · 쓰기 확인 모달 유지) + **보정 삭제 정적 점검**(2단계 확인 모달 · `admin_delete_calibration` RPC · SQL 미적용 안내 · signal_edits 삭제/update 없음) + **SQL3 정적**(`allow_calibration_delete.sql` idempotent · is_moderator DELETE 정책 · RPC security definer · 감사 로그 1줄 · append-only · 중립 문구) + 배포 저장소(deploy) 반영·`ENABLE_DEMO_PREVIEW=false` 유지.
+  - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내) + 「오프라인 규칙 폴백」 배지** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **보정 삭제: [삭제] → 2단계 확인 모달(신호 ID·지역·기존 초록/점멸/빨강·"원본 기본값으로 돌아가며 감사 로그에 남습니다") → 취소(상태 변화 0) → 확인 후 실행 → 기록 3건 「삭제됨」 배지 + reset 감사 기록 1건 추가(총 11건, 기록 삭제 0) · 요약 카드(오늘 보정 수) 감소 · 이상값 경고 2→1 · 변경 이력 감사 로그** → **지도·신호 상세 보정 삭제(공유 보정값 박스 → 확인 모달 → 실행 시 박스 숨김·reset 1건 추가)** → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
   - **C 모바일 390×844**: 7탭 표시(가로 스크롤), 카드 2×2, 터치 높이(탭 46/시뮬 38/칩 34/상태 30/버튼 36+), 탭별 오버플로 0, 지도 추가·수정·Undo, **AI 확인 모달 뷰포트 내 표시·취소(상태 변화 0)**, AI 열기·응답·배경 탭 닫기, 댓글 복구.
-  - **D 실서버 흐름(fake Supabase 주입, 실제 네트워크 0)**: 잘못된 비밀번호, 연속 실패 잠금 안내, **권한 없는 계정 → "관리자 권한이 없는 계정이에요" + 로그아웃 버튼 + 운영 테이블 요청 0**, 관리자 로그인 → `실시간 연결됨` + **Realtime 채널 `{ config: { private: true } }` 구독 확인**, 데이터 로드·신뢰도, Realtime INSERT/UPDATE(문의·댓글·신고·보정), 실서버 UPDATE/DELETE 호출, UPDATE 실패 롤백, 채널 오류→재연결, 세션 만료→게이트 복귀, 권한 테이블 오류 fail-closed.
+  - **D 실서버 흐름(fake Supabase 주입, 실제 네트워크 0)**: 잘못된 비밀번호, 연속 실패 잠금 안내, **권한 없는 계정 → "관리자 권한이 없는 계정이에요" + 로그아웃 버튼 + 운영 테이블 요청 0**, 관리자 로그인 → `실시간 연결됨` + **Realtime 채널 `{ config: { private: true } }` 구독 확인**, 데이터 로드·신뢰도, Realtime INSERT/UPDATE(문의·댓글·신고·보정), 실서버 UPDATE/DELETE 호출, UPDATE 실패 롤백, 채널 오류→재연결, 세션 만료→게이트 복귀, 권한 테이블 오류 fail-closed + **작업 도우미 AI(Worker 목업)**: live 자유 질문 → `POST /api/ai/admin` + `Authorization: Bearer fake-token` + message + 대시보드 컨텍스트(문의 제목·API 상태 JSON·6,000자 이하) → `Workers AI` 배지 답변, 2번째 질문 history 2메시지 포함, **503(`AI_BINDING_MISSING`)·502(모델 오류) → 로컬 규칙 폴백 + 「Workers AI 연결 대기 중 · 임시 규칙 응답」 배지**, AI 는 데이터 변화 0 + **실서버 보정 삭제**: [삭제]→확인 모달(신호 c-6435·지역 전주 덕진구·기존 값 28/6/62)→취소(변화 0)→확인 후 실행 → `rpc('admin_delete_calibration', { p_signal_id: 'c-6435' })` 호출 · fake `signal_states` 삭제 · `signal_edits` append-only(기존 2건 보존 + `[보정 삭제]` 감사 로그 1줄) · 목록 3건(삭제됨 1·reset 1) · 요약 감소 + **SQL 미적용 `PGRST202`·권한 오류 `42501` → "보정 삭제 SQL 적용 후 사용할 수 있어요" 안내 · 상태 변화 0**.
   - **B2 운영진·주요 지역(데모)**: 운영진 탭 — 최고관리자 전용 초대 카드·읽기 전용 배너·admin 행 해제 버튼 없음, 잘못된 이메일·중복 안내, 초대(소문자 정규화·메모)→대기 목록, 초대 삭제, 부관리자 해제→최고관리자만 남음. 주요 지역 탭 — 기본 5개 도시 순서, ↑/↓ 이동·추가·삭제·되돌리기·저장(데모 로컬 미리보기), 마지막 1곳 삭제 불가, 데스크톱 오버플로 0.
   - **C 모바일 추가**: 7개 탭(탭 바 가로 스크롤)·운영진/주요 지역 탭 오버플로 0·터치 높이(해제 36·이동 36)·입력칸 16px.
   - **D2 실서버(가짜 Supabase) 운영진·주요 지역**: 초대받은 계정 로그인 → `check_my_moderator_invite` RPC 자동 승격→부관리자 진입·축하 토스트, 부관리자 읽기 전용(초대 명단 요청 0·본인 행만·해제 버튼 0), 부관리자도 주요 지역 저장(upsert), 최고관리자 초대 INSERT(payload 검증)·초대 DELETE·부관리자 해제 DELETE·주요 지역 upsert(순서·updated_by), Realtime `site_settings` UPDATE 즉시 반영, SQL 미실행(PGRST205·RPC 없음) 시 안내문 + 기본 5개 유지 + 앱 오류 0.
@@ -226,6 +244,9 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 
 ### 아직 확인/진행하지 않은 것
 - **SQL 미실행**: `supabase/admin_rls.sql` 실행과 박대원 님 계정 첫 관리자 등록은 승인 후 진행.
+- **`supabase/allow_calibration_delete.sql`도 미실행**: 보정 삭제 DELETE 정책·`admin_delete_calibration` RPC 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 관리자 콘솔이 "보정 삭제 SQL 적용 후 사용할 수 있어요" 라고 안내합니다.
+- **Worker AI 배포 전**: `wrangler.toml [ai] binding = "AI"` + `POST /api/ai/admin` 은 아직 Cloudflare 에 배포하지 않았습니다. 배포 전에는 live 자유 질문도 "Workers AI 연결 대기 중 · 임시 규칙 응답" 배지와 함께 로컬 규칙으로 폴백합니다.
+- **관리자 콘솔 새 빌드(AI 업그레이드·보정 삭제)는 아직 라이브에 배포하지 않았습니다** — 로컬 커밋·승인 후 배포 예정.
 - **`supabase/admin_team_and_regions.sql`(2차 기능)도 미실행**: `is_admin()` · `moderator_invites` · `check_my_moderator_invite()` · `site_settings` · `site_settings` Realtime 은 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 운영진 탭에서 초대 명단 자리에 안내문이, 주요 지역 저장 시 `site_settings 테이블이 아직 없어요` 안내가 뜹니다(기본 5개 도시·일반 사이트는 정상 동작). 실행 후 실제 프로젝트에서 ① 초대→가입·인증→자동 승격 ② 주요 지역 저장→일반 사이트 실시간 반영을 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름만 검증).
 - **Realtime private 채널·realtime.messages RLS(7-b)** 도 같은 SQL에 포함되어 있어, SQL 실행 전에는 실제 Realtime 구독이 승인되지 않습니다. 위 D는 fake 클라이언트로 `private:true` 옵션·흐름만 검증한 것이므로, SQL 실행 후 실제 프로젝트에서 `실시간 연결됨`을 한 번 더 확인해야 합니다.
 - **실제 Supabase 로그인/Realtime 실연동**은 SQL 실행 전이라 실서버에서 확인하지 못했고, 위 D는 fake 클라이언트로 클라이언트 로직·권한 분기를 검증한 것입니다.

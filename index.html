@@ -242,6 +242,7 @@
         <div class="edits-legend">
           <span><b>신뢰도</b> 높음 = 확인 3명+ · 보통 = 2명 · 낮음 = 1명</span>
           <span><b class="warn-t">이상값 경고</b> 초록 8~90초 · 빨강 15~180초 · 점멸 3~20초 · 주기 30~240초 범위 밖</span>
+          <span><b>보정 삭제</b> 삭제한 보정은 원본 기본값으로 돌아가며 기록은 「삭제됨」 배지로 보존 · 감사 로그에 남아요</span>
         </div>
         <div class="list" id="editList"></div>
       </section>
@@ -310,6 +311,11 @@
                 <label><span>경도</span><input id="sfLng" type="number" step="0.0001" inputmode="decimal"></label>
               </div>
               <p id="sfMsg" class="f-msg" role="alert" hidden></p>
+              <div id="sigCalibBox" class="sig-calib" hidden>
+                <div class="sc-head"><b>공유 보정값</b><span id="sigCalibMeta"></span></div>
+                <div id="sigCalibVals" class="sc-vals"></div>
+                <button id="sigCalibDelBtn" class="btn danger-ghost sm" type="button" title="이 신호의 보정을 삭제하고 원본 기본값으로 되돌립니다">보정 삭제</button>
+              </div>
               <div class="f-actions">
                 <button id="sigSaveBtn" class="btn primary" type="button">수정 저장</button>
                 <button id="sigDeleteBtn" class="btn danger-ghost" type="button">삭제</button>
@@ -409,13 +415,13 @@
   </div>
 </div>
 
-<!-- ═══════════ 작업 도우미 AI (무료 · 로컬) ═══════════ -->
+<!-- ═══════════ 작업 도우미 AI (Workers AI · 로컬 규칙 폴백) ═══════════ -->
 <div id="aiBackdrop" class="ai-backdrop" hidden></div>
 <aside id="aiDrawer" class="ai-drawer" aria-label="작업 도우미 AI" aria-hidden="true">
   <div class="ai-head">
     <div class="ai-title">
       <span class="ai-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.8 4.4 4.4 1.8-4.4 1.8L12 16l-1.8-4.5L5.8 9.7l4.4-1.8z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8z"/></svg></span>
-      <div><b>작업 도우미 AI</b><span>무료 · 로컬 · API 비용 0원</span></div>
+      <div><b>작업 도우미 AI</b><span>Workers AI 무료(0원) · 미연결 시 로컬 규칙 폴백</span></div>
     </div>
     <button id="aiCloseBtn" class="icon-btn" type="button" aria-label="작업 도우미 닫기">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>

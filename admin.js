@@ -91,7 +91,21 @@
     }
   };
 
-  var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '' };
+  var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '', pending: false, history: [], lastMode: '' };
+  /* ── 작업 도우미 AI 업그레이드 ──
+     · 로그인(live) 상태의 자유 질문은 Worker 의 POST /api/ai/admin (Cloudflare Workers AI · 0원)로 보낸다.
+       요청에는 Supabase 세션 토큰(Authorization: Bearer)과 대시보드 요약 컨텍스트를 함께 싣는다.
+     · Worker 가 503 AI_BINDING_MISSING 이거나 오류·네트워크 문제면 로컬 규칙 도우미로 매끄럽게 폴백하고
+       답변 배지에 「Workers AI 연결 대기 중 · 임시 규칙 응답」이라고 정직하게 표시한다.
+     · AI 응답은 조언 텍스트만 표시한다. 쓰기 작업(신호 수정·삭제·복구, 보정 삭제)은 기존 2단계 확인 모달을
+       반드시 거쳐야 하며, AI 가 상태를 직접 바꾸는 경로는 없다. */
+  var AI_ENDPOINT = API_BASE + '/api/ai/admin';
+  var AI_BADGE = 'Workers AI';
+  var AI_BADGE_LOCAL = '오프라인 규칙 폴백';
+  var AI_BADGE_FALLBACK = 'Workers AI 연결 대기 중 · 임시 규칙 응답';
+  var AI_TIMEOUT_MS = 20000;
+  var AI_HISTORY_MAX_MESSAGES = 12;
+  var AI_CONTEXT_MAX_CHARS = 6000;
 
   var MapView = {
     inited: false, mode: 'offline', container: null, domLayer: null,
@@ -309,6 +323,7 @@
     State.mode = 'gate';
     State.loading = false;
     document.body.dataset.mode = 'gate';
+    AI.history = []; AI.pending = false; AI.lastMode = '';
     closeAI(true);
     closeConfirmModal();
     $('appView').hidden = true;
@@ -980,7 +995,8 @@
     State.comments.forEach(function (c) { if (c.moderation_status === 'hidden_pending_review') cPending++; });
     var anomaly = 0, today = 0, last24 = 0;
     var now = Date.now(), todayK = dayKey(now);
-    State.edits.forEach(function (e) {
+    /* 보정 삭제(reset)로 원본 기본값이 된 기록과 삭제 감사 로그는 «현재 유효한 보정» 집계에서 뺀다. */
+    activeEdits().forEach(function (e) {
       if (detectAnomaly(e).length) anomaly++;
       var t = new Date(e.created_at).getTime();
       if (dayKey(t) === todayK) today++;
@@ -1343,14 +1359,168 @@
   }
 
   /* ── ③ 최근 보정 ── */
+  /* ── 보정 삭제(reset) · append-only 감사 로그 도우미 ──
+     · signal_edits 기록은 지우지 않는다. 대신 삭제된 보정의 과거 기록은 「삭제됨」 배지로 보존하고,
+       삭제할 때마다 note 가 '[보정 삭제]' 로 시작하는 감사 로그 1줄을 signal_edits 에 추가한다.
+     · 삭제된 보정은 현재 유효한 보정(오늘 보정 수 · 이상값 · 지도 신호 상세)에서 빠지므로
+       목록·요약 카드가 즉시 갱신된다. */
+  var EDIT_RESET_PREFIX = '[보정 삭제]';
+  function isResetEdit(e) { return !!e && String(e.note || '').indexOf(EDIT_RESET_PREFIX) === 0; }
+  function latestResetAt(signalId) {
+    var t = 0;
+    State.edits.forEach(function (x) {
+      if (x.signal_id === signalId && isResetEdit(x)) { var v = new Date(x.created_at).getTime(); if (isFinite(v) && v > t) t = v; }
+    });
+    return t;
+  }
+  function isEditCleared(e) {
+    if (!e || isResetEdit(e)) return false;
+    var rt = latestResetAt(e.signal_id);
+    return rt > 0 && new Date(e.created_at).getTime() <= rt;
+  }
+  function activeEdits() {
+    return State.edits.filter(function (e) { return !isResetEdit(e) && !isEditCleared(e); });
+  }
+  function regionForSignal(signalId) {
+    if (!signalId) return '';
+    var hit = State.tickets.filter(function (t) { return t.signal_id === signalId && t.region; })[0];
+    if (hit) return hit.region;
+    /* 신호 ID 에 박힌 5자리 시군구 코드(cw-30200-… → 대전 유성구) · 전주 레거시 c-/s-/o- → eco */
+    var regs = State.index && Array.isArray(State.index.regions) ? State.index.regions : [];
+    var m = /(?:^|-)(\d{5})(?:-|$)/.exec(String(signalId));
+    if (m) {
+      var r = regs.filter(function (x) { return String(x.code) === m[1]; })[0];
+      if (r) return ((r.sido || '') + ' ' + (r.sigungu || '')).trim();
+    }
+    if (/^(c|s|o)-/.test(String(signalId))) {
+      var leg = regs.filter(function (x) { return x.code === 'eco'; })[0];
+      if (leg) return ((leg.sido || '') + ' ' + (leg.sigungu || '')).trim();
+      return '전북특별자치도 전주시 덕진구';
+    }
+    var sg = signalById(signalId);
+    return sg && sg.region ? sg.region : '';
+  }
+  function latestCalibrationEdit(signalId) {
+    var list = activeEdits().filter(function (e) { return e.signal_id === signalId; }).sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
+    return list[0] || null;
+  }
+  function calibDeleteErrorMsg(err) {
+    var code = String((err && err.code) || '');
+    var msg = String((err && err.message) || '');
+    if (code === 'PGRST202' || /Could not find the function|admin_delete_calibration/i.test(msg)) return '보정 삭제 SQL 적용 후 사용할 수 있어요';
+    if (code === '42501' || code === '403' || /permission denied|MODERATOR_ONLY|AUTH_REQUIRED|row-level security/i.test(msg)) return '보정 삭제 SQL 적용 후 사용할 수 있어요 (관리자 권한 오류)';
+    return '';
+  }
+  function applyCalibrationDeleted(signalId, auditRow) {
+    if (State.statesById) delete State.statesById[signalId];
+    if (auditRow && !State.edits.some(function (e) { return String(e.edit_id) === String(auditRow.edit_id); })) {
+      State.edits.unshift(normalizeEdit(auditRow));
+    }
+  }
+  function syncSignalCalibUI(signalId) {
+    if (State.tab === 'map' && State.selectedSignalId === signalId) {
+      var s = activeSignalById(signalId);
+      if (s) fillSignalForm(s); else renderSignalCalib(null);
+    }
+  }
+  function openCalibDeleteModal(edit) {
+    if (State.mode === 'gate' || !edit) return;
+    var signalId = edit.signal_id ? String(edit.signal_id) : '';
+    if (!signalId) return;
+    var latest = latestCalibrationEdit(signalId) || edit;
+    var region = regionForSignal(signalId) || '지역 미지정';
+    var st = State.statesById && State.statesById[signalId];
+    var cycle = Number(latest.green_sec || 0) + Number(latest.warn_sec || 0) + Number(latest.red_sec || 0);
+    var lines = [
+      { dot: 'amber', text: '대상 · 신호 ' + signalId + ' · ' + region },
+      { dot: 'red', text: '기존 값 · 초록 ' + latest.green_sec + '초 / 점멸 ' + latest.warn_sec + '초 / 빨강 ' + latest.red_sec + '초 (주기 ' + cycle + '초)' + (st && st.confirm_count != null ? ' · ' + st.confirm_count + '명 확인' : '') },
+      { dot: 'blue', text: '삭제 후 · 이 신호는 원본 기본값으로 돌아가며, signal_edits 감사 로그에 「보정 삭제」 기록 1줄이 추가됩니다. 기존 보정 기록은 지우지 않고 「삭제됨」 배지로 보존합니다.' }
+    ];
+    openConfirmModal({
+      kind: 'calibration',
+      title: '보정 삭제 실행 확인',
+      desc: '신호 ' + signalId + ' 의 공유 보정을 삭제합니다. 이 신호는 원본 기본값으로 돌아가며 감사 로그에 남습니다. 아직 아무것도 바뀌지 않았어요. [확인 후 실행]을 누르면 적용됩니다.',
+      lines: lines,
+      confirmLabel: '확인 후 실행 (보정 삭제)',
+      run: function () { deleteCalibration(edit, latest); }
+    });
+  }
+  async function deleteCalibration(edit, latest) {
+    if (State.mode === 'gate') return;
+    var signalId = edit && edit.signal_id ? String(edit.signal_id) : '';
+    if (!signalId) return;
+    var snap = latest || edit;
+    if (State.mode === 'demo') {
+      applyCalibrationDeleted(signalId, {
+        edit_id: 'demo-reset-' + Date.now(), signal_id: signalId,
+        green_sec: snap.green_sec, warn_sec: snap.warn_sec, red_sec: snap.red_sec, phase: snap.phase || 'green',
+        editor_nick: '데모 관리자', note: EDIT_RESET_PREFIX + ' 원본 기본값 복원 · 관리자 삭제',
+        created_at: new Date().toISOString()
+      });
+      addHistory('delete', '보정 삭제', signalId + ' · 초록 ' + snap.green_sec + '/점멸 ' + snap.warn_sec + '/빨강 ' + snap.red_sec + '초 → 원본 기본값 복원 (감사 로그 기록)',
+        { before: null, beforeText: '보정값 초록 ' + snap.green_sec + ' / 점멸 ' + snap.warn_sec + ' / 빨강 ' + snap.red_sec + '초 (신호 ' + signalId + ') · 삭제 후 원본 기본값', after: null });
+      saveWorkspace();
+      renderAll();
+      syncSignalCalibUI(signalId);
+      toast('보정을 삭제했어요 · ' + signalId + ' · 원본 기본값으로 복원 (감사 로그 기록)', 'ok');
+      return;
+    }
+    if (State.mode !== 'live' || !State.sb) return;
+    var res = null;
+    try {
+      res = await State.sb.rpc('admin_delete_calibration', { p_signal_id: signalId });
+    } catch (e) {
+      if (isExpiredError(e)) { handleSessionExpired(); return; }
+      toast(calibDeleteErrorMsg(e) || ('보정 삭제에 실패했어요 · ' + ((e && e.message) || '네트워크 오류')), 'err');
+      return;
+    }
+    var err = res && res.error;
+    if (err) {
+      if (isExpiredError(err)) { handleSessionExpired(); return; }
+      var msg = calibDeleteErrorMsg(err) || ('보정 삭제에 실패했어요 · ' + (err.message || err.code || '오류'));
+      toast(msg, 'err');
+      if (msg.indexOf('SQL 적용 후') >= 0) {
+        pushAIBot({ lead: '보정 삭제 기능은 아직 서버 DB에 준비되지 않았어요. 승인 후 Supabase SQL Editor에서 allow_calibration_delete.sql 을 실행하면 바로 쓸 수 있어요. 아무것도 바뀌지 않았어요.' });
+      }
+      return;
+    }
+    var data = (res && res.data) || {};
+    if (data && data.ok === false) {
+      if (data.error === 'NOT_FOUND') {
+        if (State.statesById) delete State.statesById[signalId];
+        renderAll(); syncSignalCalibUI(signalId);
+        toast('이미 원본 기본값이에요 · 삭제할 보정이 없어요', 'info');
+        return;
+      }
+      toast('보정 삭제에 실패했어요 · ' + (data.error || '오류'), 'err');
+      return;
+    }
+    var audit = data.audit || {};
+    applyCalibrationDeleted(signalId, {
+      edit_id: audit.edit_id != null ? audit.edit_id : ('local-reset-' + Date.now()),
+      signal_id: signalId,
+      green_sec: snap.green_sec, warn_sec: snap.warn_sec, red_sec: snap.red_sec, phase: snap.phase || 'green',
+      editor_nick: audit.editor_nick || '관리자',
+      note: audit.note || (EDIT_RESET_PREFIX + ' 원본 기본값 복원 · 관리자 삭제'),
+      created_at: audit.created_at || new Date().toISOString()
+    });
+    addHistory('delete', '보정 삭제', signalId + ' · 초록 ' + snap.green_sec + '/점멸 ' + snap.warn_sec + '/빨강 ' + snap.red_sec + '초 → 원본 기본값 복원 · signal_edits 감사 로그 기록',
+      { before: null, beforeText: '보정값 초록 ' + snap.green_sec + ' / 점멸 ' + snap.warn_sec + ' / 빨강 ' + snap.red_sec + '초 (신호 ' + signalId + ') · 삭제 후 원본 기본값', after: null });
+    saveWorkspace();
+    renderAll();
+    syncSignalCalibUI(signalId);
+    toast('보정을 삭제했어요 · ' + signalId + ' · 원본 기본값으로 복원 (감사 로그 기록)', 'ok');
+  }
   function renderEdits() {
     var list = $('editList'); list.textContent = '';
     if (State.loading && State.mode === 'live' && !State.edits.length) { list.appendChild(el('div', { class: 'empty', text: '보정 기록을 불러오는 중이에요…' })); return; }
     var items = State.edits.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
     if (!items.length) { list.appendChild(el('div', { class: 'empty', text: '아직 보정 기록이 없어요.' })); return; }
     items.forEach(function (e) {
-      var reasons = detectAnomaly(e);
-      var anomaly = reasons.length > 0;
+      var reset = isResetEdit(e);
+      var cleared = isEditCleared(e);
+      var reasons = reset ? [] : detectAnomaly(e);
+      var anomaly = reasons.length > 0 && !cleared;
       var isNew = !!State.newEdits[e.edit_id];
       var conf = confirmOf(e);
       var cm = confidenceMeta(conf);
@@ -1363,6 +1533,7 @@
           class: 'sig-chip', type: 'button', dataset: { copy: e.signal_id }, attrs: { title: '신호 ID 복사' },
           on: { click: function () { copyText(e.signal_id, '신호 ID가 복사됐어요 · ' + e.signal_id); } }
         }, [el('span', { text: e.signal_id }), el('span', { html: IC.copy })]),
+        (cleared || reset) ? el('span', { class: 'del-pill', text: '삭제됨' }) : null,
         isNew ? el('span', { class: 'new-pill', text: '신규' }) : null,
         el('span', { class: 'ec-time', text: fmtRel(e.created_at), attrs: { title: fmtAbs(e.created_at) } })
       ]));
@@ -1371,11 +1542,20 @@
         el('span', { class: 'val v-amber' }, ['점멸 ', el('b', { text: String(e.warn_sec) }), '초']),
         el('span', { class: 'val v-red' }, ['빨강 ', el('b', { text: String(e.red_sec) }), '초']),
         el('span', { class: 'val v-cycle' }, ['주기 ', el('b', { text: String(cycle) }), '초']),
-        el('span', { class: 'conf ' + cm.cls, text: '신뢰도 ' + cm.label + ' · ' + conf + '명 확인' })
+        reset ? el('span', { class: 'conf', text: '보정 삭제 감사 기록' }) : el('span', { class: 'conf ' + cm.cls, text: '신뢰도 ' + cm.label + ' · ' + conf + '명 확인' })
       ]));
-      if (anomaly) kids.push(el('div', { class: 'ec-warn' }, [el('span', { html: IC.warn }), el('span', { text: '이상값 의심 — ' + reasons.join(' · ') })]));
-      if (e.note) kids.push(el('p', { class: 'ec-note', text: '메모: ' + e.note }));
-      list.appendChild(el('article', { class: 'edit-card' + (anomaly ? ' is-anomaly' : '') + (isNew ? ' is-new' : '') }, kids));
+      if (anomaly && !cleared) kids.push(el('div', { class: 'ec-warn' }, [el('span', { html: IC.warn }), el('span', { text: '이상값 의심 — ' + reasons.join(' · ') })]));
+      if (e.note) kids.push(el('p', { class: 'ec-note', text: (reset ? '' : '메모: ') + e.note }));
+      if (!reset && !cleared) {
+        kids.push(el('div', { class: 'ec-actions' }, [
+          el('button', {
+            class: 'btn danger-ghost sm edit-del-btn', type: 'button', dataset: { delSignal: e.signal_id },
+            text: '삭제', attrs: { title: '이 신호의 보정을 삭제하고 원본 기본값으로 되돌립니다', 'aria-label': '신호 ' + e.signal_id + ' 보정 삭제' },
+            on: { click: function () { openCalibDeleteModal(e); } }
+          })
+        ]));
+      }
+      list.appendChild(el('article', { class: 'edit-card' + (anomaly ? ' is-anomaly' : '') + (isNew ? ' is-new' : '') + (cleared ? ' is-cleared' : '') + (reset ? ' is-reset' : ''), dataset: { editId: String(e.edit_id), signalId: e.signal_id } }, kids));
     });
   }
 
@@ -1544,6 +1724,25 @@
     if (!text) { m.hidden = true; m.textContent = ''; return; }
     m.hidden = false; m.textContent = text;
   }
+  /* 지도·신호 상세 — 이 신호에 공유 보정이 있으면 보정값과 [보정 삭제] 버튼을 보여 준다. */
+  function renderSignalCalib(s) {
+    var box = $('sigCalibBox'); if (!box) return;
+    var id = s && s.id ? String(s.id) : '';
+    var e = id ? latestCalibrationEdit(id) : null;
+    if (!e) { box.hidden = true; if ($('sigCalibVals')) $('sigCalibVals').textContent = ''; return; }
+    box.hidden = false;
+    var meta = $('sigCalibMeta');
+    if (meta) meta.textContent = '최근 보정 ' + fmtRel(e.created_at) + ' · ' + (e.editor_nick || '이웃');
+    var vals = $('sigCalibVals');
+    if (vals) {
+      vals.textContent = '';
+      vals.appendChild(el('span', { class: 'val v-green', text: '초록 ' + e.green_sec + '초' }));
+      vals.appendChild(el('span', { class: 'val v-amber', text: '점멸 ' + e.warn_sec + '초' }));
+      vals.appendChild(el('span', { class: 'val v-red', text: '빨강 ' + e.red_sec + '초' }));
+    }
+    var btn = $('sigCalibDelBtn');
+    if (btn) btn.onclick = function () { openCalibDeleteModal(e); };
+  }
   function resetFormEmpty() {
     $('sigFormTitle').textContent = '신호 선택';
     $('sigFormId').textContent = '—';
@@ -1552,6 +1751,7 @@
     $('sigSaveBtn').hidden = true;
     $('sigDeleteBtn').hidden = true;
     $('sigCancelBtn').hidden = State.formMode !== 'add';
+    renderSignalCalib(null);
     showFormMsg('선택된 신호가 없어요. [＋ 신호등 추가]로 새 신호를 만들어 보세요.');
   }
   function fillSignalForm(s) {
@@ -1568,6 +1768,7 @@
     $('sigSaveBtn').textContent = '수정 저장';
     $('sigDeleteBtn').hidden = false;
     $('sigCancelBtn').hidden = true;
+    renderSignalCalib(s);
     showFormMsg('');
     $('mapPickHint').hidden = true;
     MapView.picking = false;
@@ -1589,6 +1790,7 @@
     $('sigSaveBtn').textContent = '신호 추가';
     $('sigDeleteBtn').hidden = true;
     $('sigCancelBtn').hidden = false;
+    renderSignalCalib(null);
     showFormMsg('');
     $('mapPickHint').hidden = false;
     MapView.picking = true;
@@ -1747,6 +1949,7 @@
       kind: kind, title: title, detail: detail, at: new Date().toISOString(),
       by: meta.by || currentActor(),
       before: meta.before === undefined ? null : (meta.before ? clone(meta.before) : null),
+      beforeText: meta.beforeText || '',
       after: meta.after ? clone(meta.after) : null,
       via: meta.via || ''
     });
@@ -1842,8 +2045,8 @@
           el('span', { class: 'hist-time', text: '언제 · ' + fmtAbs(h.at) + ' (' + fmtRel(h.at) + ')', attrs: { title: fmtAbs(h.at) } })
         ])
       ];
-      if (h.before !== undefined) {
-        kids.push(el('div', { class: 'hist-prev', text: '이전 값 · ' + signalSnapshotText(h.before) }));
+      if (h.before !== undefined || h.beforeText) {
+        kids.push(el('div', { class: 'hist-prev', text: '이전 값 · ' + (h.beforeText || signalSnapshotText(h.before)) }));
       }
       box.appendChild(el('div', { class: 'hist-item' }, kids));
     });
@@ -2240,7 +2443,11 @@
     box.scrollTop = box.scrollHeight;
   }
   function pushAIBot(spec) {
-    var bubble = el('div', { class: 'ai-bubble' });
+    spec = spec || {};
+    var bubble = el('div', { class: 'ai-bubble' + (spec.badge === null ? '' : ' has-badge') });
+    /* 답변 배지: Workers AI(진짜 AI) vs 오프라인 규칙 폴백(로컬 규칙) vs 연결 대기 안내 */
+    var badgeText = spec.badge === undefined ? AI_BADGE_LOCAL : spec.badge;
+    if (badgeText) bubble.appendChild(el('span', { class: 'ai-badge' + (spec.badgeKind ? ' ' + spec.badgeKind : ''), text: badgeText }));
     if (spec.lead) bubble.appendChild(el('p', { class: 'ai-lead', text: spec.lead }));
     if (spec.lines && spec.lines.length) {
       var lines = el('div', { class: 'ai-lines' });
@@ -2264,12 +2471,122 @@
   }
   function buildAIGreeting() {
     return {
-      lead: '안녕하세요! 관리자 작업 도우미예요. 이 화면 안에서만 계산하는 무료 로컬 어시스턴트라 API 비용이 0원이에요.',
+      badge: null,
+      lead: '안녕하세요! 관리자 작업 도우미예요. 로그인 상태에서 질문하면 Cloudflare Workers AI(무료 · 추가 키 0개)가 지금 대시보드 데이터를 참고해 간결하게 답하고, 연결 전이거나 문제가 있으면 이 화면 안에서 계산하는 로컬 규칙 도우미가 대신 답해요. 어떤 상태도 직접 바꾸지 않아요.',
       lines: [
         { dot: 'green', text: '지금 컨텍스트: ' + aiContextText() }
       ],
       actions: [{ label: '미처리 요약', act: 'summary' }, { label: '이상값 점검', act: 'anomaly' }, { label: '답변 초안', act: 'draft' }]
     };
+  }
+  /* AI 컨텍스트: 현재 대시보드 요약 수치·문의/신고 제목·API 상태 JSON (최대 6,000자) */
+  function aiApiSummary() {
+    var out = {};
+    ['health', 'ulsan', 'seoul'].forEach(function (k) {
+      var r = State.api && State.api.data ? State.api.data[k] : null;
+      if (!r) { out[k] = null; return; }
+      var j = r.json || {};
+      var row = { http: r.status || 0, ok: !!(r.ok && j.ok !== false), ms: r.ms != null ? r.ms : null, at: r.at || null };
+      if (k === 'health') { row.ulsanKey = !!j.ulsanKeyConfigured; row.seoulKey = !!j.seoulKeyConfigured; row.aiConfigured = j.aiConfigured === true; }
+      if (k === 'ulsan') { row.count = j.count != null ? j.count : null; row.activeCount = j.activeCount != null ? j.activeCount : null; row.stale = j.stale === true; row.ageMs = j.ageMs != null ? j.ageMs : null; }
+      if (k === 'seoul') { row.itstId = j.itstId || API_SEOUL_ITST; row.stale = j.stale === true; row.ageMs = j.ageMs != null ? j.ageMs : null; }
+      out[k] = row;
+    });
+    return out;
+  }
+  function buildAIContext() {
+    var s = summaryData();
+    var base = {
+      service: '초록불 지도 관리자 콘솔',
+      mode: State.mode, role: State.role || '',
+      summary: s,
+      totals: { tickets: State.tickets.length, comments: State.comments.length, edits: State.edits.length, activeEdits: activeEdits().length, signals: activeSignals().length, deletedSignals: deletedSignals().length },
+      api: aiApiSummary()
+    };
+    var tickets = State.tickets.slice(0, 12).map(function (t) {
+      return { no: t.ticket_no, type: t.ticket_type, status: t.status, region: t.region || '', signal_id: t.signal_id || '', title: truncate(String(t.description || '').replace(/\s+/g, ' '), 60) };
+    });
+    var comments = State.comments.filter(function (c) { return c.moderation_status === 'hidden_pending_review'; }).slice(0, 8).map(function (c) {
+      return { signal_id: c.signal_id, nick: c.author_nick || '', reports: c.report_count, body: truncate(String(c.body || '').replace(/\s+/g, ' '), 50) };
+    });
+    var edits = State.edits.slice(0, 12).map(function (e) {
+      return { signal_id: e.signal_id, green_sec: e.green_sec, warn_sec: e.warn_sec, red_sec: e.red_sec, editor_nick: e.editor_nick, note: truncate(e.note || '', 40), created_at: e.created_at, cleared: isEditCleared(e) || isResetEdit(e) };
+    });
+    var ctx = Object.assign({}, base, { tickets: tickets, pendingComments: comments, recentEdits: edits });
+    var str = JSON.stringify(ctx);
+    if (str.length > AI_CONTEXT_MAX_CHARS) {
+      ctx = Object.assign({}, base, { tickets: tickets.slice(0, 5), pendingComments: comments.slice(0, 4), recentEdits: edits.slice(0, 5) });
+      str = JSON.stringify(ctx);
+    }
+    if (str.length > AI_CONTEXT_MAX_CHARS) str = JSON.stringify(base);
+    if (str.length > AI_CONTEXT_MAX_CHARS) str = str.slice(0, AI_CONTEXT_MAX_CHARS);
+    return str;
+  }
+  function rememberAIHistory(q, answer) {
+    AI.history.push({ role: 'user', content: truncate(q, 1000) });
+    AI.history.push({ role: 'assistant', content: truncate(answer, 1000) });
+    while (AI.history.length > AI_HISTORY_MAX_MESSAGES) AI.history.shift();
+    while (AI.history.length && AI.history[0].role !== 'user') AI.history.shift();
+  }
+  function removeAIPending() {
+    var box = $('aiMsgs'); if (!box) return;
+    var nodes = box.querySelectorAll('.ai-msg.ai-pending');
+    for (var i = 0; i < nodes.length; i++) nodes[i].parentNode.removeChild(nodes[i]);
+  }
+  function pushAIPending() {
+    var box = $('aiMsgs'); if (!box) return;
+    var wrap = el('div', { class: 'ai-msg bot ai-pending' });
+    var bubble = el('div', { class: 'ai-bubble has-badge' });
+    bubble.appendChild(el('span', { class: 'ai-badge lg-ai', text: AI_BADGE }));
+    bubble.appendChild(el('p', { class: 'ai-lead', text: 'Workers AI가 답변을 만들고 있어요…' }));
+    wrap.appendChild(bubble);
+    box.appendChild(wrap);
+    box.scrollTop = box.scrollHeight;
+  }
+  async function askWorkersAI(q) {
+    if (State.mode !== 'live' || !State.sb) return { ok: false, reason: 'offline' };
+    var token = '';
+    try {
+      var sess = await State.sb.auth.getSession();
+      token = (sess && sess.data && sess.data.session && sess.data.session.access_token) || '';
+    } catch (e) { token = ''; }
+    if (!token) return { ok: false, reason: 'no_session' };
+    var ctrl = null, timer = null;
+    try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
+    if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, AI_TIMEOUT_MS);
+    try {
+      var res = await fetch(AI_ENDPOINT, {
+        method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({ message: truncate(q, 1000), context: buildAIContext(), history: AI.history.slice(-AI_HISTORY_MAX_MESSAGES) }),
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      var txt = await res.text();
+      var j = null; try { j = JSON.parse(txt); } catch (e) { j = null; }
+      if (res.ok && j && j.ok === true && typeof j.answer === 'string' && j.answer.trim()) {
+        return { ok: true, answer: j.answer.trim(), model: j.model || '', badge: j.badge || AI_BADGE };
+      }
+      return { ok: false, reason: 'worker', status: res.status, error: (j && j.error) || ('HTTP ' + res.status) };
+    } catch (e) {
+      return { ok: false, reason: (e && e.name === 'AbortError') ? 'timeout' : 'network' };
+    } finally { if (timer) clearTimeout(timer); }
+  }
+  async function sendAIQuestion(q) {
+    if (AI.pending) { toast('AI가 앞선 질문에 답하는 중이에요 · 잠시만요', 'info'); return; }
+    AI.pending = true;
+    pushAIPending();
+    var res = await askWorkersAI(q);
+    removeAIPending();
+    AI.pending = false;
+    if (res.ok) {
+      AI.lastMode = 'ai';
+      rememberAIHistory(q, res.answer);
+      pushAIBot({ lead: res.answer, badge: AI_BADGE, badgeKind: 'lg-ai' });
+      return;
+    }
+    AI.lastMode = 'fallback';
+    /* Worker 미연결(503)·오류·네트워크 실패 → 로컬 규칙 도우미로 매끄럽게 폴백 + 정직한 배지 */
+    answerAIFree(q, { badge: AI_BADGE_FALLBACK, badgeKind: 'lg-warn' });
   }
   function buildSummaryResponse() {
     var s = summaryData();
@@ -2457,27 +2774,31 @@
     else if (act === 'draft') pushAIBot(buildDraftResponse());
     else if (act === 'undo') pushAIBot(buildUndoResponse());
   }
-  function answerAIFree(q) {
-    if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushAIBot(buildSummaryResponse()); return; }
-    if (/이상|점검|범위|비정상/.test(q)) { pushAIBot(buildAnomalyResponse()); return; }
-    if (/답변|초안|회신|문의.*답/.test(q)) { pushAIBot(buildDraftResponse()); return; }
-    if (/되돌|undo|복구|취소|이력/i.test(q)) { pushAIBot(buildUndoResponse()); return; }
+  function pushLocalBot(spec, opts) {
+    if (opts && opts.badge) { spec.badge = opts.badge; spec.badgeKind = opts.badgeKind || ''; }
+    pushAIBot(spec);
+  }
+  function answerAIFree(q, opts) {
+    if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushLocalBot(buildSummaryResponse(), opts); return; }
+    if (/이상|점검|범위|비정상/.test(q)) { pushLocalBot(buildAnomalyResponse(), opts); return; }
+    if (/답변|초안|회신|문의.*답/.test(q)) { pushLocalBot(buildDraftResponse(), opts); return; }
+    if (/되돌|undo|복구|취소|이력/i.test(q)) { pushLocalBot(buildUndoResponse(), opts); return; }
     if (/신호|지도|추가|수정|마커/.test(q)) {
-      pushAIBot({
+      pushLocalBot({
         lead: '지도·신호 탭에서 신호등을 추가·수정·삭제(소프트 삭제)하고 1탭으로 되돌릴 수 있어요.',
         lines: [
           { dot: 'green', text: '[＋ 신호등 추가]를 누르면 지도를 클릭해 위치를 잡거나 좌표·이름·타입·시간을 직접 입력해 마커를 바로 만들 수 있어요.' },
           { dot: 'blue', text: '목록에서 신호를 고르면 오른쪽 편집 카드에서 초록·점멸·빨강·잠금 여부·이름을 바꿔 [수정 저장]하면 돼요.' },
-          { dot: 'amber', text: '삭제는 소프트 삭제(deletedAt 표시·숨김)라 「삭제된 신호 · 복구 대기」의 [복구] 버튼이나 [↶ 되돌리기]로 되살릴 수 있어요.' }
+          { dot: 'amber', text: '삭제는 소프트 삭제(deletedAt 표시·숨김)라 「삭제된 신호 · 복구 대기」의 [복구] 버튼이나 [↶ 되돌리기]로 되살릴 수 있어요. 공유 보정은 「최근 보정」 탭의 [삭제]로 원본 기본값으로 되돌릴 수 있어요(확인 모달 · 감사 로그).' }
         ],
         actions: [{ label: '지도 탭 열기', act: 'goto:map' }, { label: '신호등 추가', act: 'addSignal' }]
-      });
+      }, opts);
       return;
     }
-    pushAIBot({
+    pushLocalBot({
       lead: '무슨 일을 도와드릴까요? 아래 빠른 칩을 누르거나 "미처리 요약", "이상값 점검", "답변 초안", "되돌리기"처럼 말해 주세요.',
       actions: [{ label: '미처리 요약', act: 'summary' }, { label: '이상값 점검', act: 'anomaly' }, { label: '답변 초안', act: 'draft' }, { label: '최근 변경 되돌리기 안내', act: 'undo' }]
-    });
+    }, opts);
   }
   function maybeCloseAINarrow() { if (window.innerWidth < 1220) closeAI(true); }
   function runAIAction(act) {
@@ -2548,6 +2869,8 @@
     if (!q) return;
     $('aiInput').value = '';
     addAIMessage('user', truncate(q, 200));
+    /* 로그인(live) 상태면 Workers AI(POST /api/ai/admin)로 진짜 AI 답변을 받는다. 데모·게이트는 로컬 규칙. */
+    if (State.mode === 'live' && State.sb) { sendAIQuestion(q); return; }
     answerAIFree(q);
   }
 
@@ -3600,6 +3923,7 @@
   /* 테스트·디버그용 최소 노출 (읽기 전용 아님 — 상태 확인용) */
   window.__krAdmin = {
     state: State,
+    ai: AI,
     flags: { ENABLE_DEMO_PREVIEW: ENABLE_DEMO_PREVIEW, DEMO_ALLOWED: DEMO_ALLOWED, IS_LOCAL_HOST: IS_LOCAL_HOST },
     api: {
       state: State.api,
