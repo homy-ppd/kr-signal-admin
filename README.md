@@ -202,11 +202,15 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 
 ## 4. 검증 결과 (Playwright · Chromium headless)
 
-- 스크립트: `/workspace/web-apps/kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`)
-- 최종 결과: **309 passed / 0 failed** — `kr-signal-admin-verify/verify_report.json` (2027-01-01, 2차 기능 운영진·주요 지역 포함)
+- 스크립트
+  - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 기존 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드): **337 passed / 0 failed** (`verify_report.json`)
+  - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
+  - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0): **69 passed / 0 failed** (`live_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
+  - `/workspace/browser/kr-admin-api-status-desktop.png` — 1280×900, 라이브 로그인 게이트(다크 옵스 콘솔)
+  - `/workspace/browser/kr-admin-api-status-panel.png` — 1280×900, 로그인 후 실시간 공공 API 상태판(Worker 목업 정상 3줄 로그)
 - 커버 범위
   - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성.
   - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내)** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.

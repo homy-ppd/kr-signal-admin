@@ -830,13 +830,13 @@ body.confirm-open { overflow: hidden; }
 
 /* 게이트 상단 콘솔 상태줄 */
 .gate-console {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: -4px 0 14px; padding: 6px 9px;
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin: -4px 0 14px; padding: 6px 8px;
   border: 1px solid var(--line-soft); border-radius: 8px; background: rgba(255, 255, 255, .02);
-  font-family: var(--mono); font-size: 10.5px; color: var(--muted); letter-spacing: 0;
+  font-family: var(--mono); font-size: 9.6px; color: var(--muted); letter-spacing: 0;
 }
 .gate-console .gc-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 3px rgba(210, 153, 34, .15); flex: 0 0 auto; }
 .gate-console .gc-sep { color: var(--subtle); }
-.gate-console .gc-state { margin-left: auto; color: var(--warn); font-weight: 700; letter-spacing: .05em; }
+.gate-console .gc-state { margin-left: auto; color: var(--warn); font-weight: 700; letter-spacing: .03em; }
 .gate-foot-mono { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--line-soft); border-radius: 5px; color: var(--muted); font-size: 10px; }
 
 /* 상태판 카드 */
