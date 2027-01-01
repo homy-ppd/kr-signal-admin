@@ -2476,7 +2476,7 @@
   function aiContextText() {
     var s = summaryData();
     return (State.mode === 'demo' ? '데모 데이터' : '실데이터 · Realtime') +
-      ' · 문의 ' + State.tickets.length + '(미처리 ' + s.pendingTickets + ') · 댓글 ' + State.comments.length + '(검토 대기 ' + s.cPending + ') · 보정 ' + State.edits.length + '(이상값 ' + s.anomaly + ') · 신호 ' + activeSignals().length + '개' + (deletedSignals().length ? '(삭제됨 ' + deletedSignals().length + ')' : '') + ' · 되돌리기 ' + State.undoStack.length + '단계';
+      ' · 문의 ' + State.tickets.length + '(미처리 ' + s.pendingTickets + ') · 댓글 ' + State.comments.length + '(검토 대기 ' + s.cPending + ') · 보정 ' + State.edits.length + '(이상값 ' + s.anomaly + ') · 작업 신호 ' + activeSignals().length + '개' + (deletedSignals().length ? '(삭제됨 ' + deletedSignals().length + ')' : '') + ' · 되돌리기 ' + State.undoStack.length + '단계';
   }
   function updateAI() {
     var ctx = $('aiCtx'); if (ctx) ctx.textContent = '컨텍스트 · ' + aiContextText();
@@ -2486,6 +2486,51 @@
       var ra = a.status === 'open' ? 0 : 1, rb = b.status === 'open' ? 0 : 1;
       return ra - rb || (new Date(a.created_at) - new Date(b.created_at));
     });
+  }
+  /* 작업 도우미 AI 답변용 안전 마크다운 렌더러.
+     · 지원: **굵게** · `인라인 코드` · 줄머리 * 또는 - 불릿 · 개행(빈 줄 단락 구분)
+     · DOM 노드(textContent)로만 조립하고 HTML 문자열 주입을 쓰지 않는다. HTML 태그는 글자 그대로 표시된다. */
+  function renderAIMarkdown(text) {
+    var frag = document.createDocumentFragment();
+    var src = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+    if (!src.trim()) return frag;
+    function inline(target, str) {
+      var i = 0, buf = '';
+      function flush() { if (buf) { target.appendChild(document.createTextNode(buf)); buf = ''; } }
+      while (i < str.length) {
+        if (str.substr(i, 2) === '**') {
+          var bend = str.indexOf('**', i + 2);
+          if (bend > i + 2) { flush(); target.appendChild(el('strong', { text: str.slice(i + 2, bend) })); i = bend + 2; continue; }
+        }
+        if (str.charAt(i) === '`') {
+          var cend = str.indexOf('`', i + 1);
+          if (cend > i + 1) { flush(); target.appendChild(el('code', { text: str.slice(i + 1, cend) })); i = cend + 1; continue; }
+        }
+        buf += str.charAt(i); i++;
+      }
+      flush();
+    }
+    var lines = src.split('\n');
+    var list = null;
+    function closeList() { if (list) { frag.appendChild(list); list = null; } }
+    lines.forEach(function (line) {
+      var t = line.replace(/\s+$/, '');
+      var bm = t.match(/^\s*(?:[*\-•])\s+(.*)$/);
+      if (bm) {
+        if (!list) list = el('ul', { class: 'ai-md-list' });
+        var li = el('li');
+        inline(li, bm[1]);
+        list.appendChild(li);
+        return;
+      }
+      if (!t.trim()) { closeList(); return; }
+      closeList();
+      var para = el('p', { class: 'ai-md-p' });
+      inline(para, t.replace(/^\s+/, ''));
+      frag.appendChild(para);
+    });
+    closeList();
+    return frag;
   }
   function addAIMessage(role, content) {
     var box = $('aiMsgs'); if (!box) return;
@@ -2506,7 +2551,11 @@
     /* 답변 배지: Workers AI(진짜 AI) vs 오프라인 규칙 폴백(로컬 규칙) vs 연결 대기 안내 */
     var badgeText = spec.badge === undefined ? AI_BADGE_LOCAL : spec.badge;
     if (badgeText) bubble.appendChild(el('span', { class: 'ai-badge' + (spec.badgeKind ? ' ' + spec.badgeKind : ''), text: badgeText }));
-    if (spec.lead) bubble.appendChild(el('p', { class: 'ai-lead', text: spec.lead }));
+    if (spec.lead) {
+      var leadWrap = el('div', { class: 'ai-lead ai-md' });
+      leadWrap.appendChild(renderAIMarkdown(spec.lead));
+      bubble.appendChild(leadWrap);
+    }
     if (spec.lines && spec.lines.length) {
       var lines = el('div', { class: 'ai-lines' });
       spec.lines.forEach(function (ln) {
@@ -2552,23 +2601,178 @@
     });
     return out;
   }
-  function buildAIContext() {
+  /* ── 신호 ID → 지역·좌표 온디맨드 조회 (공개 샤드 JSON · 세션 내 캐시) ──
+     · 질문에 신호 ID(sg-·cw-·osm-·tgis-·api-seoul-·api-ulsan-·레거시 c-/s-/o-)가
+       등장할 때만 공개 샤드(kr-signal/data/...)를 받아 해당 행을 찾는다.
+     · 공개 샤드 경로: jsDelivr → raw.githubusercontent → GitHub Pages 순서로 시도.
+       (GitHub Pages 의 kr-signal 사이트는 번들 data.json 만 올라가 shards/*.json 은 404) */
+  var SIGNAL_SHARE_URL = 'https://homy-ppd.github.io/kr-signal/?signal=';
+  var SIGNAL_SHARD_BASES = [
+    'https://cdn.jsdelivr.net/gh/homy-ppd/kr-signal@main/data/',
+    'https://raw.githubusercontent.com/homy-ppd/kr-signal/main/data/',
+    'https://homy-ppd.github.io/kr-signal/data/'
+  ];
+  var SIGNAL_SHARD_CACHE = {};
+  var SIGNAL_LOOKUP_NOTE = '질문에 나온 신호 ID를 초록불 지도 공개 데이터에서 조회한 결과입니다. found=true 인 항목은 location 문자열과 좌표·도로명·지번·shareUrl 을 그대로 근거로 위치를 답하세요. found=false 이면 그 사유를 솔직히 말하고 위치를 추측하지 마세요.';
+  function signalRegionInfo(id) {
+    var sid = String(id || '').trim();
+    if (!sid) return null;
+    var code = '';
+    var m = sid.match(/^(?:osm|tgis|cw|sg)-([0-9A-Za-z]+)-/);
+    if (m) code = m[1];
+    else if (/^[cso]-\d+$/.test(sid)) code = 'eco';
+    else if (/^api-ulsan-/.test(sid)) code = '31140';
+    else if (/^api-seoul-/.test(sid)) return { code: 'seoul', label: '서울특별시', sido: '서울특별시', sigungu: '', shard: '', known: true };
+    else return null;
+    var regs = State.index && Array.isArray(State.index.regions) ? State.index.regions : [];
+    for (var i = 0; i < regs.length; i++) {
+      var r = regs[i];
+      if (r && String(r.code) === code) {
+        var sd = String(r.sido || ''), sg = String(r.sigungu || '');
+        var lb = String(r.label || '');
+        if (!lb || /\(/.test(lb)) lb = (sd + ' ' + sg).trim() || lb;
+        return { code: code, label: lb, sido: sd, sigungu: sg, shard: String(r.shard || ('shards/' + code + '.json')), known: true };
+      }
+    }
+    return { code: code, label: '', sido: '', sigungu: '', shard: code === 'eco' ? 'eco-legacy.json' : ('shards/' + code + '.json'), known: false };
+  }
+  function signalRegionLabel(id) {
+    var r = signalRegionInfo(id);
+    return r && r.label ? r.label : '';
+  }
+  function extractSignalIds(text) {
+    var s = String(text || ''), out = [];
+    var re = /(?:^|[^0-9A-Za-z_-])((?:osm|tgis|cw|sg)-[0-9A-Za-z]+-[0-9A-Za-z]+|api-seoul-\d+|api-ulsan-[0-9A-Za-z_-]+|[cso]-\d+)(?![0-9A-Za-z_-])/g;
+    var m;
+    while ((m = re.exec(s))) {
+      var id = m[1];
+      if (out.indexOf(id) < 0) out.push(id);
+      if (out.length >= 5) break;
+    }
+    return out;
+  }
+  function fetchJsonWithTimeout(url, ms) {
+    return new Promise(function (resolve, reject) {
+      var ctrl = null, timer = null, done = false;
+      function finish(err, val) { if (done) return; done = true; if (timer) clearTimeout(timer); if (err) reject(err); else resolve(val); }
+      try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
+      if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} finish(new Error('timeout')); }, ms);
+      fetch(url, { cache: 'force-cache', signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function (j) { finish(null, j); }, function (e) { finish(e || new Error('fetch failed')); });
+    });
+  }
+  async function loadSignalShard(code) {
+    if (SIGNAL_SHARD_CACHE[code]) return SIGNAL_SHARD_CACHE[code];
+    var info = signalRegionInfo('sg-' + code + '-000000');
+    var regs = State.index && Array.isArray(State.index.regions) ? State.index.regions : [];
+    var reg = null;
+    for (var i = 0; i < regs.length; i++) if (regs[i] && String(regs[i].code) === String(code)) reg = regs[i];
+    var path = (reg && reg.shard) ? String(reg.shard) : ((info && info.shard) || ('shards/' + code + '.json'));
+    var lastErr = null;
+    for (var k = 0; k < SIGNAL_SHARD_BASES.length; k++) {
+      try {
+        var j = await fetchJsonWithTimeout(SIGNAL_SHARD_BASES[k] + path, 9000);
+        if (j && typeof j === 'object') { SIGNAL_SHARD_CACHE[code] = { raw: j, region: reg || null }; return SIGNAL_SHARD_CACHE[code]; }
+      } catch (e) { lastErr = e; }
+    }
+    throw (lastErr || new Error('shard fetch failed'));
+  }
+  function findSignalInShard(shard, id) {
+    var raw = shard.raw || {};
+    var reg = shard.region || {};
+    var regionName = signalRegionLabel(id) || String(reg.label || ((reg.sido || raw.sido || '') + ' ' + (reg.sigungu || raw.sigungu || '')).trim());
+    function build(lat, lng, kind, road, jibun) {
+      var la = Number(lat), ln = Number(lng);
+      if (!isFinite(la) || !isFinite(ln)) return null;
+      var jb = String(jibun || '').trim(), rd = String(road || '').trim();
+      var loc = (regionName || '지역 미상') + ' · ' + (jb ? (jb + ' 부근') : '좌표 지점') +
+        '(위도 ' + la + ', 경도 ' + ln + ')' + (rd ? ' · 도로명 ' + rd : '');
+      return {
+        id: id, found: true, kind: kind, lat: la, lng: ln,
+        region: regionName || '', sido: String(reg.sido || raw.sido || ''), sigungu: String(reg.sigungu || raw.sigungu || ''),
+        road: rd, jibun: jb, location: loc,
+        shareUrl: SIGNAL_SHARE_URL + encodeURIComponent(id)
+      };
+    }
+    /* 레거시(eco-legacy.json): crosswalks · signals · osm{crosswalks, signals} */
+    if (Array.isArray(raw.crosswalks) || Array.isArray(raw.signals) || raw.osm) {
+      var i, r;
+      if (id.indexOf('c-') === 0) {
+        var cseq = id.slice(2);
+        for (i = 0; i < (raw.crosswalks || []).length; i++) {
+          r = raw.crosswalks[i];
+          if (String(r.seq) === cseq) return build(r.lat, r.lon, '횡단보도', r.road || r.name || '', r.jibun || '');
+        }
+      } else if (id.indexOf('s-') === 0) {
+        var sno = id.slice(2);
+        for (i = 0; i < (raw.signals || []).length; i++) {
+          r = raw.signals[i];
+          if (String(r.no) === sno) return build(r.lat, r.lon, '신호등 지점', r.road || '', r.jibun || '');
+        }
+      } else if (id.indexOf('o-') === 0 && raw.osm) {
+        var oid = id.slice(2), ocs = raw.osm.crosswalks || [], oss = raw.osm.signals || [];
+        for (i = 0; i < ocs.length; i++) if (String(ocs[i].osmId || '') === oid) return build(ocs[i].lat, ocs[i].lon, '횡단보도(OSM)', ocs[i].road || ocs[i].name || '', '');
+        for (i = 0; i < oss.length; i++) if (String(oss[i].osmId || '') === oid) return build(oss[i].lat, oss[i].lon, '신호등 지점(OSM)', oss[i].road || oss[i].name || '', '');
+      }
+      return null;
+    }
+    /* 일반 샤드: sg/cw 배열 행 [id, lat, lng, roadIdx, jibun, flags, ...] */
+    var roads = raw.roads || [];
+    var sg = raw.sg || [], cw = raw.cw || [];
+    var k;
+    for (k = 0; k < sg.length; k++) {
+      var row = sg[k];
+      if (row && row[0] === id) return build(row[1], row[2], '신호등 지점', roads[row[3]] || '', row[4] || '');
+    }
+    for (k = 0; k < cw.length; k++) {
+      var rowc = cw[k];
+      if (rowc && rowc[0] === id) return build(rowc[1], rowc[2], '횡단보도', roads[rowc[3]] || '', rowc[4] || '');
+    }
+    return null;
+  }
+  async function lookupSignalsForQuestion(q) {
+    var ids = extractSignalIds(q);
+    var out = [];
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      var info = signalRegionInfo(id);
+      var base = { id: id, found: false, shareUrl: SIGNAL_SHARE_URL + encodeURIComponent(id) };
+      if (!info) { out.push(Object.assign(base, { reason: '신호 ID 형식을 알아보지 못했어요.' })); continue; }
+      if (info.code === 'seoul') { out.push(Object.assign(base, { region: info.label, reason: '서울 실시간 보행신호 ID는 공개 정적 데이터에 좌표가 없어 위치를 조회할 수 없어요.' })); continue; }
+      if (!info.known) { out.push(Object.assign(base, { reason: '알 수 없는 지역 코드예요. (지역 코드 ' + info.code + ')' })); continue; }
+      try {
+        var shard = await loadSignalShard(info.code);
+        var hit = findSignalInShard(shard, id);
+        if (hit) out.push(hit);
+        else out.push(Object.assign(base, { region: info.label || '', reason: (info.label ? info.label + ' 공개 데이터' : '해당 지역 공개 데이터') + '에서 이 신호 ID를 찾지 못했어요.' }));
+      } catch (e) {
+        out.push(Object.assign(base, { region: info.label || '', reason: '공개 위치 데이터를 불러오지 못했어요.' }));
+      }
+    }
+    return out;
+  }
+  function buildAIContext(signalLookup) {
     var s = summaryData();
+    var lookups = Array.isArray(signalLookup) ? signalLookup : [];
     var base = {
       service: '초록불 지도 관리자 콘솔',
       mode: State.mode, role: State.role || '',
       summary: s,
       totals: { tickets: State.tickets.length, comments: State.comments.length, edits: State.edits.length, activeEdits: activeEdits().length, signals: activeSignals().length, deletedSignals: deletedSignals().length },
-      api: aiApiSummary()
+      api: aiApiSummary(),
+      signalLookup: lookups
     };
+    if (lookups.length) base.signalLookupNote = SIGNAL_LOOKUP_NOTE;
     var tickets = State.tickets.slice(0, 12).map(function (t) {
-      return { no: t.ticket_no, type: t.ticket_type, status: t.status, region: t.region || '', signal_id: t.signal_id || '', title: truncate(String(t.description || '').replace(/\s+/g, ' '), 60) };
+      return { no: t.ticket_no, type: t.ticket_type, status: t.status, region: t.region || '', signal_id: t.signal_id || '', signal_region: signalRegionLabel(t.signal_id), title: truncate(String(t.description || '').replace(/\s+/g, ' '), 60) };
     });
     var comments = State.comments.filter(function (c) { return c.moderation_status === 'hidden_pending_review'; }).slice(0, 8).map(function (c) {
-      return { signal_id: c.signal_id, nick: c.author_nick || '', reports: c.report_count, body: truncate(String(c.body || '').replace(/\s+/g, ' '), 50) };
+      return { signal_id: c.signal_id, signal_region: signalRegionLabel(c.signal_id), nick: c.author_nick || '', reports: c.report_count, body: truncate(String(c.body || '').replace(/\s+/g, ' '), 50) };
     });
     var edits = State.edits.slice(0, 12).map(function (e) {
-      return { signal_id: e.signal_id, green_sec: e.green_sec, warn_sec: e.warn_sec, red_sec: e.red_sec, editor_nick: e.editor_nick, note: truncate(e.note || '', 40), created_at: e.created_at, cleared: isEditCleared(e) || isResetEdit(e) };
+      return { signal_id: e.signal_id, signal_region: signalRegionLabel(e.signal_id), green_sec: e.green_sec, warn_sec: e.warn_sec, red_sec: e.red_sec, editor_nick: e.editor_nick, note: truncate(e.note || '', 40), created_at: e.created_at, cleared: isEditCleared(e) || isResetEdit(e) };
     });
     var ctx = Object.assign({}, base, { tickets: tickets, pendingComments: comments, recentEdits: edits });
     var str = JSON.stringify(ctx);
@@ -2601,7 +2805,7 @@
     box.appendChild(wrap);
     box.scrollTop = box.scrollHeight;
   }
-  async function askWorkersAI(q) {
+  async function askWorkersAI(q, signalLookup) {
     if (State.mode !== 'live' || !State.sb) return { ok: false, reason: 'offline' };
     var token = '';
     try {
@@ -2616,7 +2820,7 @@
       var res = await fetch(AI_ENDPOINT, {
         method: 'POST', cache: 'no-store',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-        body: JSON.stringify({ message: truncate(q, 1000), context: buildAIContext(), history: AI.history.slice(-AI_HISTORY_MAX_MESSAGES) }),
+        body: JSON.stringify({ message: truncate(q, 1000), context: buildAIContext(signalLookup), history: AI.history.slice(-AI_HISTORY_MAX_MESSAGES) }),
         signal: ctrl ? ctrl.signal : undefined
       });
       var txt = await res.text();
@@ -2633,7 +2837,10 @@
     if (AI.pending) { toast('AI가 앞선 질문에 답하는 중이에요 · 잠시만요', 'info'); return; }
     AI.pending = true;
     pushAIPending();
-    var res = await askWorkersAI(q);
+    /* 질문에 신호 ID가 있을 때만 공개 샤드를 온디맨드로 받아 위치를 컨텍스트에 싣는다. */
+    var lookups = [];
+    try { lookups = await lookupSignalsForQuestion(q); } catch (e) { lookups = []; }
+    var res = await askWorkersAI(q, lookups);
     removeAIPending();
     AI.pending = false;
     if (res.ok) {
@@ -2651,7 +2858,7 @@
       detail = String(res.reason);
     }
     var fbBadge = detail ? (AI_BADGE_FALLBACK + ' (' + detail + ')') : AI_BADGE_FALLBACK;
-    answerAIFree(q, { badge: fbBadge, badgeKind: 'lg-warn' });
+    answerAIFree(q, { badge: fbBadge, badgeKind: 'lg-warn' }, lookups);
   }
   function buildSummaryResponse() {
     var s = summaryData();
@@ -2843,7 +3050,24 @@
     if (opts && opts.badge) { spec.badge = opts.badge; spec.badgeKind = opts.badgeKind || ''; }
     pushAIBot(spec);
   }
-  function answerAIFree(q, opts) {
+  function buildSignalLocationResponse(lookups) {
+    var lines = [], found = 0;
+    lookups.forEach(function (x) {
+      if (x && x.found) {
+        found++;
+        lines.push({ dot: 'green', text: x.id + ' · ' + x.kind + ' · ' + x.location });
+        lines.push({ dot: 'blue', text: '공유 링크 · ' + x.shareUrl });
+      } else if (x) {
+        lines.push({ dot: 'amber', text: x.id + ' · 위치를 확인하지 못했어요 · ' + (x.reason || '공개 데이터 없음') });
+      }
+    });
+    var lead = found
+      ? ('질문에 나온 신호 ID ' + lookups.length + '개 중 ' + found + '개의 위치를 초록불 지도 공개 데이터에서 찾았어요.')
+      : '질문에 나온 신호 ID의 위치를 공개 데이터에서 찾지 못했어요.';
+    return { lead: lead, lines: lines };
+  }
+  function answerAIFree(q, opts, lookups) {
+    if (lookups && lookups.length) { pushLocalBot(buildSignalLocationResponse(lookups), opts); return; }
     if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushLocalBot(buildSummaryResponse(), opts); return; }
     if (/이상|점검|범위|비정상/.test(q)) { pushLocalBot(buildAnomalyResponse(), opts); return; }
     if (/답변|초안|회신|문의.*답/.test(q)) { pushLocalBot(buildDraftResponse(), opts); return; }
@@ -2928,15 +3152,20 @@
     var bd = $('aiBackdrop'); if (bd) bd.hidden = true;
     if (!silent) { try { var f = $('aiFab'); if (f) f.focus({ preventScroll: true }); } catch (e) {} }
   }
+  async function handleAIAsk(q) {
+    /* 로그인(live) 상태면 Workers AI(POST /api/ai/admin)로 진짜 AI 답변을 받는다. 데모·게이트는 로컬 규칙. */
+    if (State.mode === 'live' && State.sb) { sendAIQuestion(q); return; }
+    var lookups = [];
+    try { lookups = await lookupSignalsForQuestion(q); } catch (e) { lookups = []; }
+    answerAIFree(q, null, lookups);
+  }
   function onAIFormSubmit(e) {
     if (e && e.preventDefault) e.preventDefault();
     var q = $('aiInput').value.trim();
     if (!q) return;
     $('aiInput').value = '';
     addAIMessage('user', truncate(q, 200));
-    /* 로그인(live) 상태면 Workers AI(POST /api/ai/admin)로 진짜 AI 답변을 받는다. 데모·게이트는 로컬 규칙. */
-    if (State.mode === 'live' && State.sb) { sendAIQuestion(q); return; }
-    answerAIFree(q);
+    handleAIAsk(q);
   }
 
 
