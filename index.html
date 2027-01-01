@@ -111,6 +111,16 @@
         <span class="nb-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19V11M10 19V5M15 19v-6M20 19V8"/></svg></span>
         <span class="nb-label">통계·잠금</span>
       </button>
+      <button class="nav-btn" type="button" data-tab="team">
+        <span class="nb-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c.5-3 2.8-4.6 5.5-4.6s5 1.6 5.5 4.6"/><path d="M16 5.8a3 3 0 0 1 0 5.4"/><path d="M17.4 14.6c1.7.5 2.8 1.9 3.1 4.4"/></svg></span>
+        <span class="nb-label">운영진</span>
+        <span class="nb-count" id="navCountTeam">0</span>
+      </button>
+      <button class="nav-btn" type="button" data-tab="regions">
+        <span class="nb-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s6.2-5.2 6.2-10.2A6.2 6.2 0 0 0 5.8 10.8C5.8 15.8 12 21 12 21Z"/><circle cx="12" cy="10.6" r="2.2"/></svg></span>
+        <span class="nb-label">주요 지역</span>
+        <span class="nb-count" id="navCountRegions">0</span>
+      </button>
     </nav>
 
     <div class="sb-section-l">도구</div>
@@ -166,6 +176,8 @@
         <button class="tab-btn" type="button" data-tab="edits"><span>최근 보정</span><i class="tab-dot" id="tabDotEdits" hidden></i></button>
         <button class="tab-btn" type="button" data-tab="map"><span>지도·신호</span></button>
         <button class="tab-btn" type="button" data-tab="stats"><span>통계·잠금</span></button>
+        <button class="tab-btn" type="button" data-tab="team"><span>운영진</span></button>
+        <button class="tab-btn" type="button" data-tab="regions"><span>주요 지역</span></button>
       </nav>
     </div>
 
@@ -316,6 +328,55 @@
             <p class="box-note">실시간 API 연동 신호는 로그인한 사용자도 보정할 수 없어요(DB RPC·트리거·RLS 3중 차단). 잠금 규칙은 관리자 SQL로만 바꿀 수 있어요.</p>
           </section>
         </div>
+      </section>
+
+      <!-- ⑥ 운영진 관리 (최고관리자 admin 전용 · 부관리자 이메일 초대·해제) -->
+      <section class="panel" id="panel-team" aria-label="운영진 관리" hidden>
+        <div id="teamReadonly" class="ro-banner" role="note" hidden></div>
+        <div class="team-grid">
+          <div class="side-card team-invite-card" id="teamInviteCard">
+            <div class="side-head"><h4>부관리자 초대</h4><span class="side-sub">이메일 허용 목록</span></div>
+            <p class="box-note">초대한 이메일로 가입·메일 인증을 마친 사람이 관리자 콘솔에 로그인하면 자동으로 <b>부관리자(moderator)</b>가 돼요. 초대 명단은 최고관리자만 볼 수 있어요.</p>
+            <label class="f-row"><span>이메일</span><input id="tiEmail" type="email" maxlength="254" placeholder="helper@example.com" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+            <label class="f-row"><span>메모 (선택 · 최대 120자)</span><input id="tiNote" type="text" maxlength="120" placeholder="예: 주말 댓글·신고 검토 담당" autocomplete="off"></label>
+            <p id="teamMsg" class="f-msg" role="alert" hidden></p>
+            <div class="f-actions"><button id="tiAddBtn" class="btn primary" type="button">＋ 부관리자 초대</button></div>
+          </div>
+
+          <div class="side-card">
+            <div class="side-head"><h4>대기 중인 초대</h4><span class="side-sub" id="inviteCount">0명</span></div>
+            <div id="inviteList" class="team-list"></div>
+          </div>
+
+          <div class="side-card">
+            <div class="side-head"><h4>현재 운영진</h4><span class="side-sub" id="staffCount">0명</span></div>
+            <div id="staffList" class="team-list"></div>
+          </div>
+        </div>
+        <p class="hint"><span class="hint-dot" aria-hidden="true">i</span> 최고관리자(<code>admin</code>)는 해제할 수 없어요(DB RLS도 <code>role &lt;&gt; 'admin'</code>만 삭제 허용). 부관리자는 다른 사람을 초대하거나 초대 명단을 볼 수 없어요. 명단의 UUID는 Supabase Authentication → Users 에서 확인할 수 있어요.</p>
+      </section>
+
+      <!-- ⑦ 주요 지역 관리 (관리자 저장 → 일반 사용자 사이트 실시간 반영) -->
+      <section class="panel" id="panel-regions" aria-label="주요 지역 관리" hidden>
+        <div class="reg-grid">
+          <div class="side-card">
+            <div class="side-head"><h4>주요 지역 순서</h4><span class="side-sub" id="regCount">0곳</span></div>
+            <p class="box-note">맨 위 지역부터 일반 사이트 상단 지역 칩과 「전국 현황」 주요 지역 바로가기에 보여요(최대 12곳). 저장하면 접속 중인 사용자 화면에도 실시간으로 반영돼요.</p>
+            <div id="regList" class="reg-list"></div>
+            <p id="regMsg" class="f-msg" role="alert" hidden></p>
+            <div class="f-actions">
+              <button id="regSaveBtn" class="btn primary" type="button">저장 · 사이트에 반영</button>
+              <button id="regResetBtn" class="btn ghost" type="button">되돌리기</button>
+            </div>
+            <p class="box-note" id="regStatus"></p>
+          </div>
+          <div class="side-card">
+            <div class="side-head"><h4>지역 추가</h4><span class="side-sub" id="regSearchSub">시군구 검색</span></div>
+            <label class="f-row"><span>이름 · 코드 검색</span><input id="regSearch" type="search" placeholder="예: 유성구 · 수원시 · 30200" autocomplete="off" spellcheck="false"></label>
+            <div id="regSearchList" class="reg-results"></div>
+          </div>
+        </div>
+        <p class="hint"><span class="hint-dot" aria-hidden="true">i</span> 지역 코드는 5자리 시군구 코드예요. 저장 값은 Supabase <code>site_settings</code>(<code>key = featured_regions</code>)에 들어가고, 일반 사이트는 값이 없거나 아직 SQL을 실행하지 않았으면 기본 5개 도시로 정상 동작해요.</p>
       </section>
     </main>
 

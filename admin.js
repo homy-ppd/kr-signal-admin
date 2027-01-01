@@ -35,11 +35,19 @@
     comments: { title: '댓글·신고', panel: 'panel-comments' },
     edits: { title: '최근 보정', panel: 'panel-edits' },
     map: { title: '지도·신호', panel: 'panel-map' },
-    stats: { title: '통계·잠금', panel: 'panel-stats' }
+    stats: { title: '통계·잠금', panel: 'panel-stats' },
+    team: { title: '운영진 관리', panel: 'panel-team' },
+    regions: { title: '주요 지역 관리', panel: 'panel-regions' }
   };
   var TYPE_LABEL = { crosswalk: '횡단보도', signal: '교차로', osm: 'OSM' };
   var HIST_LABEL = { add: '추가', edit: '수정', delete: '삭제', restore: '복구', undo: '되돌리기' };
   var UNDO_KIND = { add: '추가', edit: '수정', delete: '삭제' };
+  /* 주요 지역 기본값 — 전국 서비스용 중립 5개 도시(대전 유성구 · 경기 수원시 · 전북 군산시 · 울산 남구 · 서울 동작구).
+     site_settings(key='featured_regions') 값이 없거나 아직 SQL 을 실행하지 않았을 때 이 값으로 동작합니다. */
+  var FEATURED_DEFAULT = ['30200', '41110', '52130', '31140', '11590'];
+  var FEATURED_MAX = 12;
+  var ROLE_LABEL = { admin: '최고관리자', moderator: '부관리자', demo: '데모 미리보기' };
+  var SITE_SETTINGS_KEY = 'featured_regions';
 
   var CFG = { url: '', key: '', valid: false, hasLib: false };
 
@@ -57,7 +65,10 @@
     simSeq: 0,
     loginFails: 0, loginLockUntil: 0, sessionTimer: null,
     rt: { status: 'off', everConnected: false },
-    _prevSummary: null
+    _prevSummary: null,
+    promoted: false,
+    team: { invites: [], moderators: [], loaded: false, loading: false, error: '', inviteError: '', busy: false },
+    regions: { codes: FEATURED_DEFAULT.slice(), saved: FEATURED_DEFAULT.slice(), loaded: false, loading: false, error: '', msg: '', busy: false, query: '', updatedAt: '', updatedBy: '', dirty: false }
   };
 
   var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '' };
@@ -349,7 +360,14 @@
 
   async function verifyModerator(user) {
     State.user = user;
+    State.promoted = false;
     showGate({ checking: true, checkingText: '관리자 권한을 확인하고 있어요…' });
+    /* 초대받은 이메일 + 메일 인증을 마친 계정이면 부관리자로 자동 승격(서버 RPC · security definer · moderator 전용 role).
+       SQL(admin_team_and_regions.sql) 미실행이면 함수가 없어 오류가 오지만 조용히 무시하고 기존 권한 확인으로 넘어갑니다. */
+    try {
+      var claim = await State.sb.rpc('check_my_moderator_invite');
+      if (claim && !claim.error && claim.data && claim.data.promoted === true) State.promoted = true;
+    } catch (eClaim) { /* 초대 승격은 덤 — 실패해도 권한 확인은 그대로 진행 */ }
     var role = null, err = null;
     try {
       var res = await State.sb.from('signal_moderators').select('role').eq('user_id', user.id).maybeSingle();
@@ -494,6 +512,10 @@
     State.loading = false;
     subscribeRealtime();
     renderAll();
+    if (State.promoted) { State.promoted = false; toast('초대가 승인돼 부관리자(moderator) 권한이 생겼어요 · 환영합니다!', 'ok'); }
+    /* 운영진·주요 지역은 탭을 열 때도 읽지만, 사이드바 숫자와 실시간 반영을 위해 로그인 직후 조용히 한 번 읽습니다. */
+    loadTeamData(true);
+    loadRegionsData(true);
   }
 
   function enterDemo() {
@@ -509,6 +531,7 @@
     State.filterType = 'all'; State.filterComment = 'all';
     State._prevSummary = null;
     buildDemoData();
+    buildDemoTeamAndRegions();
     loadWorkspace();
     showApp();
     setRealtime('demo');
@@ -711,6 +734,7 @@
       }).then(function (j) {
         State.index = j;
         if (State.tab === 'stats') renderStats();
+        if (State.tab === 'regions') renderRegions();
         renderSecBar(); renderSummary();
       }).catch(function () {
         State.indexError = '커버리지 통계(data/index.json)를 불러오지 못했어요.';
@@ -768,6 +792,10 @@
           handleRealtime(table, payload);
         });
       });
+      /* 주요 지역 설정(site_settings) 변경도 실시간 반영 — 일반 사이트가 보는 값과 같은 행을 구독 */
+      ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: 'site_settings' }, function (payload) {
+        handleRealtime('site_settings', payload);
+      });
       State.channel = ch;
       ch.subscribe(function (status) {
         if (State.mode !== 'live' || State.channel !== ch) return;
@@ -805,6 +833,19 @@
       else if (ev === 'DELETE' && old.report_id != null) { State.reports = State.reports.filter(function (r2) { return String(r2.report_id) !== String(old.report_id); }); renderAll(); }
     } else if (table === 'signal_edits') {
       if (ev === 'INSERT') ingestEdit(row, 'realtime');
+    } else if (table === 'site_settings') {
+      if (row && row.key === SITE_SETTINGS_KEY) {
+        var scodes = sanitizeRegionCodes(row.value);
+        if (row.updated_at) State.regions.updatedAt = String(row.updated_at);
+        if (row.updated_by) State.regions.updatedBy = String(row.updated_by);
+        if (scodes.length && !State.regions.dirty) {
+          State.regions.codes = scodes.slice();
+          State.regions.saved = scodes.slice();
+          State.regions.loaded = true; State.regions.error = '';
+          if (State.tab === 'regions') renderRegions();
+          renderNav();
+        }
+      }
     }
   }
 
@@ -961,6 +1002,9 @@
     setDot('navDotTickets', 'tabDotTickets', State.unseen.tickets);
     setDot('navDotComments', 'tabDotComments', State.unseen.comments);
     setDot('navDotEdits', 'tabDotEdits', State.unseen.edits);
+    /* 운영진: 대기 중인 초대 수(최고관리자·데모만) · 주요 지역: 현재 주요 지역 수 */
+    setCount('navCountTeam', (State.mode === 'demo' || State.role === 'admin') ? State.team.invites.length : 0);
+    setCount('navCountRegions', State.regions.codes.length);
   }
 
   function renderSummary() {
@@ -1003,6 +1047,8 @@
     else if (State.tab === 'edits') sub = '최근 보정 ' + State.edits.length + '건 · 이상값 의심 ' + s.anomaly + '건';
     else if (State.tab === 'map') sub = '작업 신호 ' + activeSignals().length + '개' + (deletedSignals().length ? ' · 삭제됨 ' + deletedSignals().length + '개' : '') + ' · 되돌리기 ' + State.undoStack.length + '단계';
     else if (State.tab === 'stats') sub = (State.index ? '시도 ' + (State.index.coverageBySido || []).length + '곳' : '커버리지 불러오는 중') + ' · 잠금 규칙 ' + s.locks + '개';
+    else if (State.tab === 'team') sub = (State.mode === 'demo' || State.role === 'admin' ? '최고관리자 전용' : '읽기 전용 · 최고관리자만 변경') + ' · 대기 초대 ' + State.team.invites.length + '명 · 운영진 ' + State.team.moderators.length + '명';
+    else if (State.tab === 'regions') sub = '주요 지역 ' + State.regions.codes.length + '곳' + (State.regions.dirty ? ' · 저장 전 변경 있음' : ' · 사이트 상단 칩·전국 현황에 반영');
     $('secTitle').textContent = t.title;
     $('secSub').textContent = sub;
     $('simBtn').hidden = State.mode !== 'demo';
@@ -1017,6 +1063,8 @@
     else if (State.tab === 'edits') renderEdits();
     else if (State.tab === 'map') renderMapPanel();
     else if (State.tab === 'stats') renderStats();
+    else if (State.tab === 'team') renderTeam();
+    else if (State.tab === 'regions') renderRegions();
   }
 
   function switchTab(tab) {
@@ -1026,6 +1074,8 @@
     if (tab === 'comments') State.unseen.comments = 0;
     if (tab === 'edits') State.unseen.edits = 0;
     if (tab === 'map') { ensureMapInit(); }
+    if (tab === 'team') loadTeamData(false);
+    if (tab === 'regions') loadRegionsData(false);
     renderAll();
     if (tab === 'map') { MapView.render(); }
   }
@@ -2476,12 +2526,540 @@
     answerAIFree(q);
   }
 
+
+  /* ══════════════════════════ ⑥ 운영진 관리 (최고관리자 전용) ══════════════════════════
+     · 초대 명단(moderator_invites)은 DB RLS 로 is_admin() 만 읽기/추가/삭제할 수 있습니다.
+     · 부관리자(moderator)는 이 탭에서 읽기 안내만 보고, 초대·해제 버튼은 숨깁니다.
+     · 운영진 명단(signal_moderators)의 전체 조회·부관리자 삭제도 DB 에서 is_admin() 로 강제됩니다.
+     · 최고관리자(role='admin')는 UI 와 DB(RLS: role <> 'admin') 양쪽에서 해제할 수 없습니다. */
+  function showTeamMsg(text) {
+    var m = $('teamMsg'); if (!m) return;
+    if (!text) { m.hidden = true; m.textContent = ''; return; }
+    m.hidden = false; m.textContent = text;
+  }
+  function shortId(id) {
+    var s = String(id || '');
+    if (!s) return '—';
+    if (s.indexOf('demo') === 0) return '데모 관리자';
+    return s.length > 13 ? (s.slice(0, 8) + '…' + s.slice(-4)) : s;
+  }
+  function canManageTeam() { return State.mode === 'demo' || (State.mode === 'live' && State.role === 'admin'); }
+  function canEditRegions() { return State.mode === 'demo' || (State.mode === 'live' && (State.role === 'admin' || State.role === 'moderator')); }
+
+  function buildDemoTeamAndRegions() {
+    var now = Date.now();
+    State.team.invites = [
+      { email: 'helper@example.com', role: 'moderator', invited_by: 'demo-admin', note: '주말 댓글·신고 검토', created_at: new Date(now - 46 * 60000).toISOString() },
+      { email: 'night-shift@example.com', role: 'moderator', invited_by: 'demo-admin', note: null, created_at: new Date(now - 190 * 60000).toISOString() }
+    ];
+    State.team.moderators = [
+      { user_id: '00000000-0000-4000-8000-000000000001', role: 'admin', note: '대표 계정', created_at: new Date(now - 9 * 86400000).toISOString() },
+      { user_id: '00000000-0000-4000-8000-000000000002', role: 'moderator', note: '주말 댓글·신고 검토', created_at: new Date(now - 2 * 86400000).toISOString() }
+    ];
+    State.team.loaded = true; State.team.loading = false; State.team.error = ''; State.team.inviteError = ''; State.team.busy = false;
+    State.regions.codes = FEATURED_DEFAULT.slice();
+    State.regions.saved = FEATURED_DEFAULT.slice();
+    State.regions.dirty = false; State.regions.loaded = true; State.regions.loading = false;
+    State.regions.error = ''; State.regions.msg = ''; State.regions.busy = false; State.regions.query = '';
+    State.regions.updatedAt = new Date(now - 12 * 60000).toISOString(); State.regions.updatedBy = 'demo-admin';
+    if ($('tiEmail')) $('tiEmail').value = '';
+    if ($('tiNote')) $('tiNote').value = '';
+    if ($('regSearch')) $('regSearch').value = '';
+    showTeamMsg(''); showRegionMsg('');
+  }
+
+  async function loadTeamData(silent) {
+    if (State.mode === 'demo') { renderTeam(); return; }
+    if (State.mode !== 'live' || !State.sb) return;
+    if (State.team.loading) return;
+    if (!canManageTeam()) {
+      /* 부관리자: 초대 명단은 RLS 로 막혀 있어 요청하지 않고, 본인 행만 조회합니다. */
+      State.team.invites = []; State.team.inviteError = ''; State.team.error = '';
+      State.team.loading = true;
+      try {
+        var mine = await State.sb.from('signal_moderators').select('user_id,role,note,created_at').eq('user_id', State.user ? State.user.id : '').limit(1);
+        if (mine && !mine.error && Array.isArray(mine.data)) State.team.moderators = mine.data;
+      } catch (e0) { /* 본인 행 조회 실패는 치명적이지 않음 */ }
+      State.team.loading = false; State.team.loaded = true;
+      if (State.tab === 'team') renderTeam();
+      renderNav();
+      return;
+    }
+    State.team.loading = true;
+    if (!silent) { State.team.error = ''; if (State.tab === 'team') renderTeam(); }
+    try {
+      var res = await Promise.all([
+        State.sb.from('signal_moderators').select('user_id,role,note,created_at').order('created_at', { ascending: true }),
+        State.sb.from('moderator_invites').select('email,role,invited_by,note,created_at').order('created_at', { ascending: false })
+      ]);
+      if (isExpiredError(res)) { State.team.loading = false; handleSessionExpired(); return; }
+      if (res[0] && res[0].error) {
+        var te = res[0].error;
+        State.team.error = '운영진 명단을 불러오지 못했어요 · ' + (te.message || te.code || '오류');
+      } else {
+        State.team.moderators = (res[0] && Array.isArray(res[0].data)) ? res[0].data : [];
+        State.team.error = '';
+      }
+      if (res[1] && res[1].error) {
+        var ie = res[1].error;
+        var ic = String(ie.code || '');
+        State.team.inviteError = (ic === 'PGRST205' || /could not find the table/i.test(ie.message || ''))
+          ? '초대 명단 테이블(moderator_invites)이 아직 없어요 · supabase/admin_team_and_regions.sql 을 실행하면 초대 기능이 켜져요.'
+          : ('초대 명단을 불러오지 못했어요 · ' + (ie.message || ic || '오류'));
+        State.team.invites = [];
+      } else {
+        State.team.invites = (res[1] && Array.isArray(res[1].data)) ? res[1].data : [];
+        State.team.inviteError = '';
+      }
+    } catch (e) {
+      if (isExpiredError(e)) { State.team.loading = false; handleSessionExpired(); return; }
+      State.team.error = '운영진 정보를 불러오지 못했어요 · ' + (e && e.message ? e.message : '네트워크 오류');
+    }
+    State.team.loading = false; State.team.loaded = true;
+    if (State.tab === 'team') renderTeam();
+    renderNav();
+  }
+
+  function renderTeam() {
+    var staffList = $('staffList'), inviteList = $('inviteList');
+    if (!staffList || !inviteList) return;
+    var manage = canManageTeam();
+    var ro = $('teamReadonly');
+    if (ro) {
+      ro.hidden = manage;
+      if (!manage) ro.textContent = '지금은 ' + (ROLE_LABEL[State.role] || State.role || '관리자') + ' 권한이에요 · 운영진 초대·해제와 초대 명단은 최고관리자(admin)만 볼 수 있고 바꿀 수 있어요.';
+    }
+    var card = $('teamInviteCard');
+    if (card) card.hidden = !manage;
+
+    /* 대기 중인 초대 */
+    inviteList.textContent = '';
+    var inv = State.team.invites || [];
+    $('inviteCount').textContent = fmtNum(inv.length) + '명';
+    if (State.team.inviteError) {
+      inviteList.appendChild(el('div', { class: 'empty sm', text: State.team.inviteError }));
+    } else if (!manage) {
+      inviteList.appendChild(el('div', { class: 'empty sm', text: '초대 명단은 최고관리자만 볼 수 있어요.' }));
+    } else if (State.team.loading && !inv.length) {
+      inviteList.appendChild(el('div', { class: 'empty sm', text: '초대 명단을 불러오는 중이에요…' }));
+    } else if (!inv.length) {
+      inviteList.appendChild(el('div', { class: 'empty sm', text: '대기 중인 초대가 없어요. 이메일을 입력해 부관리자를 초대해 보세요.' }));
+    } else {
+      inv.forEach(function (i) {
+        var email = String(i.email || '');
+        var meta = [];
+        if (i.note) meta.push(String(i.note));
+        if (i.created_at) meta.push(fmtRel(i.created_at));
+        var kids = [
+          el('div', { class: 'tm-main' }, [
+            el('b', { class: 'tm-email', text: email, attrs: { title: email } }),
+            el('span', { class: 'tm-meta', text: meta.join(' · ') })
+          ])
+        ];
+        if (manage) {
+          kids.push(el('button', {
+            class: 'btn danger-ghost sm tm-btn', type: 'button', text: '삭제',
+            dataset: { inviteDel: email }, attrs: { 'aria-label': email + ' 초대 삭제' }
+          }));
+        }
+        inviteList.appendChild(el('div', { class: 'team-row', dataset: { invite: email } }, kids));
+      });
+    }
+
+    /* 현재 운영진 */
+    staffList.textContent = '';
+    var mods = State.team.moderators || [];
+    $('staffCount').textContent = fmtNum(mods.length) + '명';
+    if (State.team.error) {
+      staffList.appendChild(el('div', { class: 'empty sm', text: State.team.error }));
+    } else if (State.team.loading && !mods.length) {
+      staffList.appendChild(el('div', { class: 'empty sm', text: '운영진 명단을 불러오는 중이에요…' }));
+    } else if (!mods.length) {
+      staffList.appendChild(el('div', { class: 'empty sm', text: '표시할 운영진이 없어요.' }));
+    } else {
+      mods.forEach(function (m) {
+        var uid = String(m.user_id || '');
+        var role = String(m.role || 'moderator');
+        var isAdminRow = role === 'admin';
+        var isSelf = !!(State.user && State.user.id === uid);
+        var meta = [];
+        if (m.note) meta.push(String(m.note));
+        if (uid) meta.push('UID ' + shortId(uid));
+        if (m.created_at) meta.push(fmtRel(m.created_at));
+        var kids = [
+          el('div', { class: 'tm-main' }, [
+            el('b', { class: 'tm-email', text: (isAdminRow ? '👑 최고관리자' : '부관리자') + (isSelf ? ' · 나' : '') }),
+            el('span', { class: 'tm-meta', text: meta.join(' · ') })
+          ])
+        ];
+        if (manage && !isAdminRow) {
+          kids.push(el('button', {
+            class: 'btn danger-ghost sm tm-btn', type: 'button', text: '부관리자 해제',
+            dataset: { modDel: uid }, attrs: { 'aria-label': shortId(uid) + ' 부관리자 해제' }
+          }));
+        }
+        staffList.appendChild(el('div', { class: 'team-row' + (isAdminRow ? ' is-admin' : ''), dataset: { staff: uid } }, kids));
+      });
+    }
+  }
+
+  async function onTeamInvite() {
+    if (State.team.busy) return;
+    var emailEl = $('tiEmail'), noteEl = $('tiNote');
+    if (!emailEl) return;
+    var email = String(emailEl.value || '').trim().toLowerCase();
+    var note = String(noteEl ? noteEl.value : '').trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 254) { showTeamMsg('이메일 주소를 확인해 주세요.'); return; }
+    if (note.length > 120) { showTeamMsg('메모는 120자 이하로 적어 주세요.'); return; }
+    if (!canManageTeam()) { showTeamMsg('최고관리자(admin)만 부관리자를 초대할 수 있어요.'); return; }
+    if ((State.team.invites || []).some(function (i) { return String(i.email || '').toLowerCase() === email; })) {
+      showTeamMsg('이미 초대된 이메일이에요.'); return;
+    }
+    State.team.busy = true;
+    if (State.mode === 'demo') {
+      State.team.invites.unshift({ email: email, role: 'moderator', invited_by: 'demo-admin', note: note || null, created_at: new Date().toISOString() });
+      State.team.busy = false;
+      emailEl.value = ''; if (noteEl) noteEl.value = '';
+      showTeamMsg('');
+      toast('부관리자를 초대했어요 · ' + email + ' · 데모(서버 미전송)', 'ok');
+      renderAll();
+      return;
+    }
+    var res;
+    try {
+      res = await State.sb.from('moderator_invites')
+        .insert({ email: email, role: 'moderator', invited_by: State.user ? State.user.id : null, note: note || null })
+        .select('email,role,invited_by,note,created_at');
+    } catch (e) { res = { error: e }; }
+    State.team.busy = false;
+    if (!res || res.error) {
+      if (isExpiredError(res && res.error)) { handleSessionExpired(); return; }
+      var em = (res && res.error && (res.error.message || '')) || '';
+      var c = (res && res.error && res.error.code) || '';
+      if (c === 'PGRST205' || /could not find the table/i.test(em)) showTeamMsg('초대 명단 테이블(moderator_invites)이 아직 없어요 · supabase/admin_team_and_regions.sql 을 먼저 실행해 주세요.');
+      else if (c === '23505' || /duplicate key/i.test(em)) showTeamMsg('이미 초대된 이메일이에요.');
+      else if (c === '42501' || /row-level security|permission denied/i.test(em)) showTeamMsg('초대 권한이 없어요 · 최고관리자(admin) 계정으로만 초대할 수 있어요.');
+      else showTeamMsg('초대하지 못했어요 · ' + (em || '권한 또는 네트워크 오류'));
+      return;
+    }
+    var row = (res.data && res.data[0]) ? res.data[0] : { email: email, role: 'moderator', invited_by: State.user ? State.user.id : null, note: note || null, created_at: new Date().toISOString() };
+    State.team.invites = (State.team.invites || []).filter(function (i) { return String(i.email || '').toLowerCase() !== email; });
+    State.team.invites.unshift(row);
+    emailEl.value = ''; if (noteEl) noteEl.value = '';
+    showTeamMsg('');
+    toast('부관리자 초대를 추가했어요 · ' + email, 'ok');
+    renderAll();
+  }
+
+  async function onTeamInviteDelete(email) {
+    if (!email || State.team.busy) return;
+    if (!canManageTeam()) { toast('최고관리자만 초대를 삭제할 수 있어요.', 'warn'); return; }
+    if (State.mode === 'demo') {
+      State.team.invites = (State.team.invites || []).filter(function (i) { return String(i.email) !== String(email); });
+      toast('초대를 삭제했어요 · ' + email + ' · 데모(서버 미전송)', 'ok');
+      renderAll();
+      return;
+    }
+    State.team.busy = true;
+    var res;
+    try { res = await State.sb.from('moderator_invites').delete().eq('email', email).select('email'); }
+    catch (e) { res = { error: e }; }
+    State.team.busy = false;
+    if (!res || res.error) {
+      if (isExpiredError(res && res.error)) { handleSessionExpired(); return; }
+      toast('초대를 삭제하지 못했어요 · ' + ((res && res.error && res.error.message) || '권한 또는 네트워크 오류'), 'err');
+      return;
+    }
+    if (!res.data || !res.data.length) toast('삭제할 초대를 찾지 못했어요. 이미 지워졌을 수 있어요.', 'warn');
+    State.team.invites = (State.team.invites || []).filter(function (i) { return String(i.email) !== String(email); });
+    toast('초대를 삭제했어요 · ' + email, 'ok');
+    renderAll();
+  }
+
+  async function onModeratorRemove(uid) {
+    if (!uid || State.team.busy) return;
+    var m = (State.team.moderators || []).find(function (x) { return String(x.user_id) === String(uid); });
+    if (!m) return;
+    if (m.role === 'admin') { toast('최고관리자(admin)는 해제할 수 없어요.', 'warn'); return; }
+    if (State.user && State.user.id === uid) { toast('본인 권한은 해제할 수 없어요.', 'warn'); return; }
+    if (!canManageTeam()) { toast('최고관리자만 부관리자를 해제할 수 있어요.', 'warn'); return; }
+    if (State.mode === 'demo') {
+      State.team.moderators = (State.team.moderators || []).filter(function (x) { return String(x.user_id) !== String(uid); });
+      toast('부관리자 권한을 해제했어요 · ' + shortId(uid) + ' · 데모(서버 미전송)', 'ok');
+      renderAll();
+      return;
+    }
+    State.team.busy = true;
+    var res;
+    try { res = await State.sb.from('signal_moderators').delete().eq('user_id', uid).select('user_id'); }
+    catch (e) { res = { error: e }; }
+    State.team.busy = false;
+    if (!res || res.error) {
+      if (isExpiredError(res && res.error)) { handleSessionExpired(); return; }
+      toast('권한을 해제하지 못했어요 · ' + ((res && res.error && res.error.message) || '권한 또는 네트워크 오류'), 'err');
+      return;
+    }
+    if (!res.data || !res.data.length) {
+      toast('해제되지 않았어요 · 최고관리자는 DB에서 막혀 있어요.', 'warn');
+      loadTeamData(true);
+      return;
+    }
+    State.team.moderators = (State.team.moderators || []).filter(function (x) { return String(x.user_id) !== String(uid); });
+    toast('부관리자 권한을 해제했어요 · ' + shortId(uid), 'ok');
+    renderAll();
+  }
+
+  /* ══════════════════════════ ⑦ 주요 지역 관리 ══════════════════════════
+     · 값은 Supabase site_settings(key = 'featured_regions') 에 저장됩니다.
+       읽기 = 누구나, 쓰기 = is_moderator() (DB RLS).
+     · 일반 사이트(kr-signal)는 이 값을 실시간 구독해 상단 지역 칩·전국 현황 바로가기를 바꿉니다.
+     · SQL 미실행/미연결(데모)이면 기본 5개 도시로 두고, 데모에서는 로컬 미리보기만 합니다. */
+  function showRegionMsg(text) {
+    var m = $('regMsg'); if (!m) return;
+    if (!text) { m.hidden = true; m.textContent = ''; return; }
+    m.hidden = false; m.textContent = text;
+  }
+  function sanitizeRegionCodes(arr) {
+    if (!Array.isArray(arr)) return [];
+    var out = [], seen = {};
+    for (var i = 0; i < arr.length; i++) {
+      var c = String(arr[i] == null ? '' : arr[i]).trim();
+      if (!/^\d{5}$/.test(c) || seen[c]) continue;
+      seen[c] = 1; out.push(c);
+      if (out.length >= FEATURED_MAX) break;
+    }
+    return out;
+  }
+  function regionCatalog() {
+    var idx = State.index;
+    if (!idx || !Array.isArray(idx.regions)) return [];
+    return idx.regions.filter(function (r) { return r && /^\d{5}$/.test(String(r.code || '')); });
+  }
+  function regionDisplayName(code) {
+    var list = regionCatalog();
+    for (var i = 0; i < list.length; i++) if (String(list[i].code) === String(code)) return String(list[i].label || ((list[i].sido || '') + ' ' + (list[i].sigungu || '')).trim() || code);
+    return code + ' (지역 정보 없음)';
+  }
+  function regionTotalOf(code) {
+    var list = regionCatalog();
+    for (var i = 0; i < list.length; i++) if (String(list[i].code) === String(code)) return Number(list[i].total) || 0;
+    return null;
+  }
+
+  async function loadRegionsData(silent) {
+    if (!State.index && !State.indexError) loadCoverage();
+    if (State.mode === 'demo') { renderRegions(); return; }
+    if (State.mode !== 'live' || !State.sb) return;
+    if (State.regions.loading) return;
+    State.regions.loading = true;
+    if (!silent) { State.regions.error = ''; if (State.tab === 'regions') renderRegions(); }
+    var res;
+    try { res = await State.sb.from('site_settings').select('key,value,updated_at,updated_by').eq('key', SITE_SETTINGS_KEY).limit(1); }
+    catch (e) { res = { error: e }; }
+    State.regions.loading = false;
+    if (res && res.error) {
+      if (isExpiredError(res.error)) { handleSessionExpired(); return; }
+      var c = String(res.error.code || '');
+      var m = String(res.error.message || '');
+      State.regions.loaded = true;
+      State.regions.error = (c === 'PGRST205' || /could not find the table/i.test(m))
+        ? 'site_settings 테이블이 아직 없어요 · supabase/admin_team_and_regions.sql 을 실행하면 서버 저장과 실시간 반영이 켜져요. 지금은 기본 5개 도시로 동작해요.'
+        : ('주요 지역 설정을 불러오지 못했어요 · ' + (m || c || '오류'));
+      if (State.tab === 'regions') renderRegions();
+      renderNav();
+      return;
+    }
+    var row = res && Array.isArray(res.data) ? res.data[0] : null;
+    State.regions.loaded = true; State.regions.error = '';
+    if (row && row.value !== undefined && row.value !== null) {
+      var codes = sanitizeRegionCodes(row.value);
+      if (codes.length) {
+        State.regions.codes = codes.slice(); State.regions.saved = codes.slice(); State.regions.dirty = false;
+      }
+      State.regions.updatedAt = row.updated_at ? String(row.updated_at) : '';
+      State.regions.updatedBy = row.updated_by ? String(row.updated_by) : '';
+    }
+    if (State.tab === 'regions') renderRegions();
+    renderNav();
+  }
+
+  function renderRegions() {
+    var listEl = $('regList'); if (!listEl) return;
+    var codes = State.regions.codes || [];
+    var canEdit = canEditRegions();
+    $('regCount').textContent = fmtNum(codes.length) + '곳';
+    listEl.textContent = '';
+    if (!codes.length) {
+      listEl.appendChild(el('div', { class: 'empty sm', text: '주요 지역이 비어 있어요. 오른쪽에서 지역을 추가해 주세요.' }));
+    } else {
+      codes.forEach(function (code, idx) {
+        var nm = regionDisplayName(code);
+        var tot = regionTotalOf(code);
+        var rowKids = [
+          el('span', { class: 'reg-order', text: String(idx + 1) }),
+          el('div', { class: 'reg-info' }, [
+            el('b', { class: 'reg-name', text: nm }),
+            el('span', { class: 'reg-meta', text: String(code) + (tot != null ? ' · ' + fmtNum(tot) + '곳' : '') })
+          ])
+        ];
+        if (canEdit) {
+          rowKids.push(el('div', { class: 'reg-ctrl' }, [
+            el('button', { class: 'reg-ibtn', type: 'button', text: '↑', dataset: { regAct: 'up', code: code }, attrs: { 'aria-label': nm + ' 위로 이동', title: '위로 이동' }, disabled: idx === 0 }),
+            el('button', { class: 'reg-ibtn', type: 'button', text: '↓', dataset: { regAct: 'down', code: code }, attrs: { 'aria-label': nm + ' 아래로 이동', title: '아래로 이동' }, disabled: idx === codes.length - 1 }),
+            el('button', { class: 'reg-ibtn danger', type: 'button', text: '✕', dataset: { regAct: 'del', code: code }, attrs: { 'aria-label': nm + ' 삭제', title: '삭제' } })
+          ]));
+        }
+        listEl.appendChild(el('div', { class: 'reg-row' + (canEdit ? '' : ' ro'), dataset: { reg: code } }, rowKids));
+      });
+    }
+    var status = $('regStatus');
+    if (status) {
+      var bits = [];
+      if (State.mode === 'demo') bits.push('데모 미리보기 · 저장해도 서버에 전송되지 않아요');
+      else if (State.regions.error) bits.push(State.regions.error);
+      else if (State.regions.updatedAt) bits.push('마지막 저장 ' + fmtRel(State.regions.updatedAt) + (State.regions.updatedBy ? ' · ' + shortId(State.regions.updatedBy) : ''));
+      else if (State.regions.loaded) bits.push('아직 저장된 값이 없어 기본 5개 도시로 동작 중이에요');
+      if (State.regions.dirty) bits.push('저장 전 변경이 있어요');
+      status.textContent = bits.join(' · ');
+    }
+    var saveBtn = $('regSaveBtn'), resetBtn = $('regResetBtn');
+    if (saveBtn) {
+      saveBtn.disabled = !canEdit || State.regions.busy || !State.regions.dirty || !codes.length;
+      saveBtn.textContent = State.regions.busy ? '저장 중…' : '저장 · 사이트에 반영';
+      saveBtn.hidden = !canEdit;
+    }
+    if (resetBtn) { resetBtn.disabled = !canEdit || State.regions.busy || !State.regions.dirty; resetBtn.hidden = !canEdit; }
+    renderRegionSearch();
+  }
+
+  function renderRegionSearch() {
+    var box = $('regSearchList'); if (!box) return;
+    var canEdit = canEditRegions();
+    var q = String(State.regions.query || '').trim().toLowerCase().replace(/\s+/g, '');
+    var codes = State.regions.codes || [];
+    var all = regionCatalog();
+    var hits = all.filter(function (r) {
+      if (codes.indexOf(String(r.code)) >= 0) return false;
+      if (!q) return true;
+      var hay = (String(r.label || '') + ' ' + String(r.sido || '') + ' ' + String(r.sigungu || '') + ' ' + String(r.code)).toLowerCase().replace(/\s+/g, '');
+      return hay.indexOf(q) >= 0;
+    });
+    if (!q) hits.sort(function (a, b) { return (Number(b.total) || 0) - (Number(a.total) || 0); });
+    var shown = hits.slice(0, 8);
+    box.textContent = '';
+    var sub = $('regSearchSub');
+    if (sub) sub.textContent = q ? ('검색 결과 ' + fmtNum(hits.length) + '곳') : ('전국 ' + fmtNum(all.length) + '개 시군구 · 많은 곳 순');
+    if (!all.length) { box.appendChild(el('div', { class: 'empty sm', text: '지역 목록(data/index.json)을 불러오는 중이에요…' })); return; }
+    if (!shown.length) { box.appendChild(el('div', { class: 'empty sm', text: q ? '검색 결과가 없어요. 다른 이름이나 코드로 찾아보세요.' : '추가할 수 있는 지역이 없어요.' })); return; }
+    shown.forEach(function (r) {
+      var code = String(r.code);
+      var nm = String(r.label || code);
+      var kids = [
+        el('div', { class: 'reg-info' }, [
+          el('b', { class: 'reg-name', text: nm }),
+          el('span', { class: 'reg-meta', text: code + ' · ' + fmtNum(Number(r.total) || 0) + '곳' })
+        ])
+      ];
+      if (canEdit) {
+        var full = codes.length >= FEATURED_MAX;
+        kids.push(el('button', {
+          class: 'btn soft sm reg-add', type: 'button', text: full ? '가득 참' : '＋ 추가',
+          dataset: { regAdd: code }, attrs: { 'aria-label': nm + ' 주요 지역에 추가' }, disabled: full
+        }));
+      }
+      box.appendChild(el('div', { class: 'reg-result' }, kids));
+    });
+  }
+
+  function setRegionsDirty() {
+    State.regions.dirty = (State.regions.codes || []).join(',') !== (State.regions.saved || []).join(',');
+  }
+  function onRegionAdd(code) {
+    code = String(code || '');
+    if (!/^\d{5}$/.test(code)) return;
+    if (!canEditRegions()) { toast('관리자만 주요 지역을 바꿀 수 있어요.', 'warn'); return; }
+    if ((State.regions.codes || []).indexOf(code) >= 0) { toast('이미 주요 지역에 있어요 · ' + regionDisplayName(code), 'warn'); return; }
+    if ((State.regions.codes || []).length >= FEATURED_MAX) { toast('주요 지역은 최대 ' + FEATURED_MAX + '곳까지 넣을 수 있어요.', 'warn'); return; }
+    State.regions.codes.push(code);
+    State.regions.query = ''; if ($('regSearch')) $('regSearch').value = '';
+    setRegionsDirty();
+    showRegionMsg('');
+    toast('주요 지역에 추가했어요 · ' + regionDisplayName(code) + ' (저장을 눌러 반영)', 'info');
+    renderAll();
+  }
+  function onRegionRowAction(act, code) {
+    if (!canEditRegions()) return;
+    code = String(code || '');
+    var arr = State.regions.codes || [];
+    var i = arr.indexOf(code);
+    if (i < 0) return;
+    if (act === 'up' && i > 0) { var t = arr[i - 1]; arr[i - 1] = arr[i]; arr[i] = t; }
+    else if (act === 'down' && i < arr.length - 1) { var t2 = arr[i + 1]; arr[i + 1] = arr[i]; arr[i] = t2; }
+    else if (act === 'del') {
+      if (arr.length <= 1) { toast('주요 지역은 1곳 이상 남겨야 해요.', 'warn'); return; }
+      arr.splice(i, 1);
+    } else return;
+    setRegionsDirty();
+    showRegionMsg('');
+    renderAll();
+  }
+  function onRegionsReset() {
+    if (!canEditRegions()) return;
+    State.regions.codes = (State.regions.saved && State.regions.saved.length ? State.regions.saved : FEATURED_DEFAULT).slice();
+    State.regions.query = ''; if ($('regSearch')) $('regSearch').value = '';
+    setRegionsDirty();
+    showRegionMsg('');
+    toast('저장된 주요 지역으로 되돌렸어요.', 'info');
+    renderAll();
+  }
+  async function onRegionsSave() {
+    if (State.regions.busy || !canEditRegions()) return;
+    var codes = sanitizeRegionCodes(State.regions.codes);
+    if (!codes.length) { showRegionMsg('주요 지역을 1곳 이상 남겨 주세요.'); return; }
+    if (State.mode === 'demo') {
+      State.regions.codes = codes.slice(); State.regions.saved = codes.slice(); State.regions.dirty = false;
+      State.regions.updatedAt = new Date().toISOString(); State.regions.updatedBy = 'demo-admin';
+      showRegionMsg('');
+      toast('주요 지역을 저장했어요 · 데모 미리보기(서버 미전송)', 'ok');
+      renderAll();
+      return;
+    }
+    if (State.mode !== 'live' || !State.sb) return;
+    State.regions.busy = true; renderRegions();
+    var res;
+    try {
+      res = await State.sb.from('site_settings')
+        .upsert({ key: SITE_SETTINGS_KEY, value: codes, updated_by: State.user ? State.user.id : null }, { onConflict: 'key' })
+        .select('key,value,updated_at,updated_by');
+    } catch (e) { res = { error: e }; }
+    State.regions.busy = false;
+    if (!res || res.error) {
+      if (isExpiredError(res && res.error)) { handleSessionExpired(); return; }
+      var m = String((res && res.error && res.error.message) || '');
+      var c = String((res && res.error && res.error.code) || '');
+      if (c === 'PGRST205' || /could not find the table/i.test(m)) showRegionMsg('site_settings 테이블이 아직 없어요 · supabase/admin_team_and_regions.sql 을 실행한 뒤 저장해 주세요.');
+      else if (c === '42501' || /row-level security|permission denied/i.test(m)) showRegionMsg('저장 권한이 없어요 · 관리자(moderator) 계정으로만 저장할 수 있어요.');
+      else if (c === '23514' || /featured_regions/.test(m)) showRegionMsg('저장 값이 올바르지 않아요 · 5자리 지역 코드를 1~12개 넣어 주세요. (' + m + ')');
+      else showRegionMsg('저장하지 못했어요 · ' + (m || '권한 또는 네트워크 오류'));
+      renderRegions();
+      return;
+    }
+    var row = (res.data && res.data[0]) ? res.data[0] : null;
+    State.regions.codes = codes.slice(); State.regions.saved = codes.slice(); State.regions.dirty = false;
+    if (row) { State.regions.updatedAt = row.updated_at ? String(row.updated_at) : new Date().toISOString(); State.regions.updatedBy = row.updated_by ? String(row.updated_by) : (State.user ? State.user.id : ''); }
+    showRegionMsg('');
+    toast('주요 지역을 저장했어요 · 일반 사이트에 실시간 반영됩니다', 'ok');
+    renderAll();
+  }
+
   /* ══════════════════════════ 새로고침 · 시뮬레이션 ══════════════════════════ */
   async function onRefresh() {
     if (State.mode === 'demo') { renderAll(); toast('데모 화면을 새로 고쳤어요', 'info'); return; }
     if (State.mode !== 'live') return;
     if (!State.index || State.indexError) loadCoverage();
     await loadLiveData(false);
+    if (State.tab === 'team') loadTeamData(true);
+    if (State.tab === 'regions') loadRegionsData(true);
     if (!State.loadError) toast('최신 데이터를 다시 불러왔어요', 'ok');
     if (!State.channel) subscribeRealtime();
   }
@@ -2543,6 +3121,31 @@
     $('sigSaveBtn').addEventListener('click', onSigSaveClick);
     $('sigDeleteBtn').addEventListener('click', onSigDeleteClick);
     $('sigCancelBtn').addEventListener('click', cancelAddForm);
+
+    /* 운영진 관리 · 주요 지역 관리 */
+    $('tiAddBtn').addEventListener('click', onTeamInvite);
+    $('tiEmail').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); onTeamInvite(); } });
+    $('tiNote').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); onTeamInvite(); } });
+    $('inviteList').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-invite-del]') : null;
+      if (b) onTeamInviteDelete(b.getAttribute('data-invite-del'));
+    });
+    $('staffList').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-mod-del]') : null;
+      if (b) onModeratorRemove(b.getAttribute('data-mod-del'));
+    });
+    $('regList').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-reg-act]') : null;
+      if (!b) return;
+      onRegionRowAction(b.getAttribute('data-reg-act'), b.getAttribute('data-code'));
+    });
+    $('regSearchList').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-reg-add]') : null;
+      if (b) onRegionAdd(b.getAttribute('data-reg-add'));
+    });
+    $('regSearch').addEventListener('input', function () { State.regions.query = $('regSearch').value; renderRegionSearch(); });
+    $('regSaveBtn').addEventListener('click', onRegionsSave);
+    $('regResetBtn').addEventListener('click', function () { onRegionsReset(); });
 
     /* AI 쓰기 확인 모달 */
     $('confirmOkBtn').addEventListener('click', onConfirmOk);

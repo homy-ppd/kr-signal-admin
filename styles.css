@@ -773,3 +773,40 @@ body.confirm-open { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
+
+/* ═══════════════════════ ⑥ 운영진 관리 · ⑦ 주요 지역 관리 ═══════════════════════ */
+.ro-banner { margin-bottom: 10px; padding: 10px 12px; border-radius: 11px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12.5px; font-weight: 600; line-height: 1.55; }
+.team-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.team-grid .team-invite-card { grid-column: 1 / -1; }
+.team-list, .reg-list, .reg-results { display: flex; flex-direction: column; gap: 6px; max-height: 340px; overflow-y: auto; }
+.team-row { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); min-width: 0; }
+.team-row.is-admin { background: #fff7ed; border-color: #fed7aa; }
+.tm-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.tm-email { font-size: 12.5px; font-weight: 750; color: var(--ink); overflow-wrap: anywhere; }
+.tm-meta { font-size: 11px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+.team-row .tm-btn { flex: 0 0 auto; height: 30px; padding: 0 9px; font-size: 11.5px; }
+.empty.sm { padding: 16px 12px; font-size: 12px; border-radius: 11px; }
+
+.reg-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 12px; align-items: start; }
+.reg-row { display: flex; align-items: center; gap: 8px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 11px; background: #fff; min-width: 0; }
+.reg-order { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 7px; background: var(--surface-3); color: var(--ink-3); font-size: 11px; font-weight: 750; display: grid; place-items: center; }
+.reg-info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.reg-name { font-size: 12.5px; font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
+.reg-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
+.reg-ctrl { flex: 0 0 auto; display: flex; gap: 4px; }
+.reg-ibtn { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: #fff; color: var(--ink-2); font-size: 12px; font-weight: 700; display: grid; place-items: center; }
+.reg-ibtn:hover { background: var(--surface-2); }
+.reg-ibtn:disabled { opacity: .35; cursor: not-allowed; }
+.reg-ibtn.danger { color: var(--red-deep); border-color: #fecaca; }
+.reg-ibtn.danger:hover { background: #fef2f2; }
+.reg-result { display: flex; align-items: center; gap: 8px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); min-width: 0; }
+.reg-add { flex: 0 0 auto; height: 30px; padding: 0 10px; font-size: 11.5px; }
+
+@media (max-width: 760px) {
+  .team-grid, .reg-grid { grid-template-columns: 1fr; }
+  .team-grid .team-invite-card { grid-column: auto; }
+  .team-list, .reg-list, .reg-results { max-height: none; }
+  .team-row .tm-btn { height: 36px; padding: 0 10px; }
+  .reg-ibtn { width: 36px; height: 36px; }
+  .reg-add { height: 36px; }
+}

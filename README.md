@@ -3,7 +3,7 @@
 박대원 님이 들어 주신 피드백·수정사항·신고를 **바로바로(실시간)** 확인하고 처리하는 운영 콘솔입니다.
 기존 `web-apps/eco-signal/` 과는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
 
-- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql`(★ 미실행·승인 대기)
+- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` 2종(★ 모두 미실행·승인 대기)
 - 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
 - 라이브: `https://homy-ppd.github.io/kr-signal-admin/` — GitHub Pages(`.github/workflows/pages.yml`). 배포 빌드에서 `ENABLE_DEMO_PREVIEW = false`(프로덕션)로 바꾸고 `KAKAO_JS_KEY`는 `workflow_dispatch` 입력·저장소 secret/variable 로만 주입합니다(저장소에는 자리표시자만).
 
@@ -84,13 +84,15 @@
 ## 2. 화면 구성
 
 - **요약 카드 4종**(클릭하면 해당 탭 이동): 미처리 문의(접수+처리 중) · 검토 대기 댓글 · 오늘 보정 수 · API 잠금 신호(활성 접두사+개별 ID).
-- **탭 5개**
+- **탭 7개**
   1. `문의·제보` — `support_tickets`, 유형 필터, 상태 셀렉트 `접수(open)`→`처리 중(in_review)`→`완료(resolved)`(+종료 closed), 신호 ID 클릭 = 복사 + 토스트, `지도에서 보기` 버튼.
   2. `댓글·신고` — `signal_comments`/`signal_reports`, `hidden_pending_review` 우선 정렬, **`공개 복구`**(visible + report_count 0 + 신고 기록 삭제) / **`숨김 유지`**(removed) / `숨김 검토로`, 신고 사유 목록.
   3. `최근 보정` — `signal_edits`, 닉네임·신호 ID·변경 값(초록/점멸/빨강/주기)·**신뢰도**(signal_states.confirm_count 기준 높음≥3·보통2·낮음1)·**이상값 경고**(초록 8~90초 · 빨강 15~180초 · 점멸 3~20초 · 주기 30~240초 밖).
   4. `지도·신호` — 아래 3장.
   5. `통계·잠금` — `data/index.json` 시도별 커버리지 막대(14개 시도, 총 104,697곳) + `locked_signal_prefixes`/`locked_signal_ids` 현황 + 지도 잠금 데모 신호.
-- **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 5탭 바(390px에서 가로 스크롤 없이 표시), 모바일 390×844에서 가로 오버플로 0.
+  6. `운영진` — 최고관리자(`admin`) 전용 **부관리자 이메일 초대·해제** (아래 3-1).
+  7. `주요 지역` — **주요 지역(상단 지역 칩·전국 현황 바로가기) 편집·저장** → 일반 사이트(kr-signal)에 실시간 반영 (아래 3-1).
+- **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 7탭 바(390px에서는 탭 바를 가로로 스크롤), 모바일 390×844에서 가로 오버플로 0.
 
 ### 실시간(Realtime) — "연동 바로바로"
 - 관리자 권한 확인 후 `sb.channel(...).on('postgres_changes', …)` 로 `support_tickets` · `signal_comments` · `signal_reports` · `signal_edits` 4개 테이블을 구독합니다.
@@ -151,24 +153,63 @@
 
 ---
 
+## 3-1. 운영진 관리 · 주요 지역 관리 (관리자 콘솔 2차 기능 · `supabase/admin_team_and_regions.sql` ★ 미실행 · 승인 대기)
+
+`admin_rls.sql` 다음 순서로 실행합니다: `… → admin_rls.sql → ★ admin_team_and_regions.sql` (여러 번 실행해도 안전·idempotent).
+`realtime.messages` 의 `enable row level security` 는 이 파일에도 넣지 않습니다(Supabase 소유 — 다시 실행하면 `must be owner` 오류).
+
+### ① `운영진` 탭 — 부관리자 이메일 초대·해제 (최고관리자 `admin` 전용)
+
+| 구분 | 내용 |
+|---|---|
+| 초대 (`moderator_invites`) | 이메일 입력 → **`＋ 부관리자 초대`** → `INSERT moderator_invites(email 소문자·공백 제거, role='moderator', invited_by=내 id, note)` · 중복·형식 오류는 안내문 |
+| 대기 목록 | 대기 중인 초대(이메일·메모·추가 시각) + **`삭제`**(`DELETE moderator_invites where email=…`) |
+| 현재 운영진 | `signal_moderators` 전체 명단(역할·UID·메모·참여 시각) + 부관리자 행의 **`부관리자 해제`**(`DELETE signal_moderators where user_id=…`) |
+| 최고관리자 보호 | `admin` 행에는 해제 버튼이 없고(UI), DB RLS 도 `role <> 'admin'` 만 삭제 허용 · 본인 행 해제 거부 · UPDATE 권한/정책 없음(역할 변경 불가) |
+| 부관리자(`moderator`)에게는 | 초대 카드·초대 명단 **숨김** + 읽기 전용 안내 배너. 초대 명단은 요청조차 하지 않고(RLS), 운영진 목록은 본인 행만 표시 |
+
+**초대 → 승격 흐름(자동)**: 초대된 이메일로 초록불 지도에 가입 → 메일 인증 → 관리자 콘솔에 같은 이메일로 로그인하면,
+`verifyModerator()` 가 먼저 RPC **`public.check_my_moderator_invite()`** 를 호출합니다. 이 함수(security definer · authenticated 전용)는
+`auth.uid()` 의 `auth.users.email` 이 `moderator_invites` 에 있고 `email_confirmed_at` 이 있을 때만
+`signal_moderators(user_id, role='moderator')` 를 추가하고 초대 행을 지웁니다(1회용). 승격 role 은 `'moderator'` 하드코딩이라 **자기 자신을 admin 으로 올릴 수 없습니다**(`on conflict do nothing`).
+SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 권한 확인으로 넘어갑니다.
+
+### ② `주요 지역` 탭 — 상단 지역 칩·`전국 현황` 주요 지역 바로가기 (관리자 수정 → 일반 사이트 실시간 반영)
+
+- 값은 **`public.site_settings`** 의 `key = 'featured_regions'` (jsonb 배열 · 5자리 시군구 코드 1~12개) 에 저장합니다.
+  - **읽기**: `anon` · `authenticated` 공개(`SELECT` 만) / **쓰기**: `is_moderator()` 만 `INSERT` · `UPDATE` (DELETE 없음) · `updated_by`/`updated_at` 은 트리거가 서버에서 기록
+  - 값 검증 트리거: 5자리 숫자 문자열 배열 1~12개가 아니면 저장 거부(`23514`)
+  - 기본 시드: `["30200","41110","52130","31140","11590"]` = **대전 유성구 · 경기 수원시 · 전북 군산시 · 울산 남구 · 서울 동작구** (특정 동네 강조 없는 중립 기본값 · `on conflict do nothing` 이라 관리자가 바꾼 값을 덮어쓰지 않음)
+  - `supabase_realtime` publication 에 `site_settings` idempotent 추가(+ `replica identity full`) → 변경이 접속 중인 일반 사이트에 바로 전달
+- **관리자 콘솔 UI**: `data/index.json`(5자리 시군구 92곳) 검색으로 **추가**, 행마다 **↑ · ↓ 순서 이동 · ✕ 삭제**(마지막 1곳은 삭제 불가, 최대 12곳), **`저장 · 사이트에 반영`**(`site_settings` upsert, `onConflict: 'key'`), **`되돌리기`**(저장값으로 복원). 저장 전 변경은 `저장 전 변경이 있어요` 로 표시하고 저장 버튼이 활성화됩니다. 다른 관리자가 저장하면 Realtime 으로 목록이 즉시 바뀝니다(편집 중이면 덮어쓰지 않음).
+- **SQL 미실행/미연결일 때**: `site_settings` 가 없으면(PGRST205) `admin_team_and_regions.sql 을 실행하면…` 안내만 보여 주고 **기본 5개 도시**로 계속 동작합니다. 데모 미리보기에서는 로컬 저장만 하고 서버로 보내지 않습니다.
+- **일반 사이트(`web-apps/eco-signal/` → `homy-ppd/kr-signal`) 연동**: 앱 시작 시 `site_settings?key=eq.featured_regions` 를 한 번 읽어(성공하고 유효한 5자리 코드 배열일 때만) 상단 지역 칩·`전국 현황` 주요 지역 바로가기·검색 추천을 **실시간 갱신**합니다. SQL 미실행(404)이거나 값이 잘못되면 조용히 기본 5개 도시로 동작합니다.
+
+---
+
 ## 4. 검증 결과 (Playwright · Chromium headless)
 
 - 스크립트: `/workspace/web-apps/kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`)
-- 최종 결과: **225 passed / 0 failed** — `kr-signal-admin-verify/verify_report.json`
+- 최종 결과: **309 passed / 0 failed** — `kr-signal-admin-verify/verify_report.json` (2027-01-01, 2차 기능 운영진·주요 지역 포함)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
 - 커버 범위
   - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성.
   - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내)** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
-  - **C 모바일 390×844**: 5탭 표시, 카드 2×2, 터치 높이(탭 46/시뮬 38/칩 34/상태 30/버튼 36+), 탭별 오버플로 0, 지도 추가·수정·Undo, **AI 확인 모달 뷰포트 내 표시·취소(상태 변화 0)**, AI 열기·응답·배경 탭 닫기, 댓글 복구.
+  - **C 모바일 390×844**: 7탭 표시(가로 스크롤), 카드 2×2, 터치 높이(탭 46/시뮬 38/칩 34/상태 30/버튼 36+), 탭별 오버플로 0, 지도 추가·수정·Undo, **AI 확인 모달 뷰포트 내 표시·취소(상태 변화 0)**, AI 열기·응답·배경 탭 닫기, 댓글 복구.
   - **D 실서버 흐름(fake Supabase 주입, 실제 네트워크 0)**: 잘못된 비밀번호, 연속 실패 잠금 안내, **권한 없는 계정 → "관리자 권한이 없는 계정이에요" + 로그아웃 버튼 + 운영 테이블 요청 0**, 관리자 로그인 → `실시간 연결됨` + **Realtime 채널 `{ config: { private: true } }` 구독 확인**, 데이터 로드·신뢰도, Realtime INSERT/UPDATE(문의·댓글·신고·보정), 실서버 UPDATE/DELETE 호출, UPDATE 실패 롤백, 채널 오류→재연결, 세션 만료→게이트 복귀, 권한 테이블 오류 fail-closed.
+  - **B2 운영진·주요 지역(데모)**: 운영진 탭 — 최고관리자 전용 초대 카드·읽기 전용 배너·admin 행 해제 버튼 없음, 잘못된 이메일·중복 안내, 초대(소문자 정규화·메모)→대기 목록, 초대 삭제, 부관리자 해제→최고관리자만 남음. 주요 지역 탭 — 기본 5개 도시 순서, ↑/↓ 이동·추가·삭제·되돌리기·저장(데모 로컬 미리보기), 마지막 1곳 삭제 불가, 데스크톱 오버플로 0.
+  - **C 모바일 추가**: 7개 탭(탭 바 가로 스크롤)·운영진/주요 지역 탭 오버플로 0·터치 높이(해제 36·이동 36)·입력칸 16px.
+  - **D2 실서버(가짜 Supabase) 운영진·주요 지역**: 초대받은 계정 로그인 → `check_my_moderator_invite` RPC 자동 승격→부관리자 진입·축하 토스트, 부관리자 읽기 전용(초대 명단 요청 0·본인 행만·해제 버튼 0), 부관리자도 주요 지역 저장(upsert), 최고관리자 초대 INSERT(payload 검증)·초대 DELETE·부관리자 해제 DELETE·주요 지역 upsert(순서·updated_by), Realtime `site_settings` UPDATE 즉시 반영, SQL 미실행(PGRST205·RPC 없음) 시 안내문 + 기본 5개 유지 + 앱 오류 0.
+  - **SQL2 정적**: `admin_team_and_regions.sql` — `is_admin()`(security definer·anon 차단), `moderator_invites`(email PK·role moderator만·is_admin 전용 RLS 3종·권한 회수), `check_my_moderator_invite()`(인증 완료·초대 일치 시 moderator 하드코딩 승격·admin 승격 코드 0), `signal_moderators` admin 전체 SELECT·`role <> 'admin'` 만 DELETE, `site_settings`(공개 SELECT·is_moderator 쓰기·값 검증 트리거·중립 5개 시드), `supabase_realtime` 추가, `realtime.messages` 실행문 없음(소유권 오류 방지).
   - **E**: `ENABLE_DEMO_PREVIEW=false` 빌드에서 데모 버튼 숨김·`#demo` 차단.
   - **E2**: `ENABLE_DEMO_PREVIEW=true` 그대로인 빌드를 로컬 아닌 호스트(`admin.example.test`)로 열었을 때 `DEMO_ALLOWED=false`·버튼 숨김·`#demo` 차단(프로덕션 호스트 가드).
   - **F**: 최종 스크린샷 2장 + 해당 화면 콘솔 에러 0.
 
 ### 아직 확인/진행하지 않은 것
 - **SQL 미실행**: `supabase/admin_rls.sql` 실행과 박대원 님 계정 첫 관리자 등록은 승인 후 진행.
+- **`supabase/admin_team_and_regions.sql`(2차 기능)도 미실행**: `is_admin()` · `moderator_invites` · `check_my_moderator_invite()` · `site_settings` · `site_settings` Realtime 은 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 운영진 탭에서 초대 명단 자리에 안내문이, 주요 지역 저장 시 `site_settings 테이블이 아직 없어요` 안내가 뜹니다(기본 5개 도시·일반 사이트는 정상 동작). 실행 후 실제 프로젝트에서 ① 초대→가입·인증→자동 승격 ② 주요 지역 저장→일반 사이트 실시간 반영을 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름만 검증).
 - **Realtime private 채널·realtime.messages RLS(7-b)** 도 같은 SQL에 포함되어 있어, SQL 실행 전에는 실제 Realtime 구독이 승인되지 않습니다. 위 D는 fake 클라이언트로 `private:true` 옵션·흐름만 검증한 것이므로, SQL 실행 후 실제 프로젝트에서 `실시간 연결됨`을 한 번 더 확인해야 합니다.
 - **실제 Supabase 로그인/Realtime 실연동**은 SQL 실행 전이라 실서버에서 확인하지 못했고, 위 D는 fake 클라이언트로 클라이언트 로직·권한 분기를 검증한 것입니다.
 - **카카오 실지도**는 `__KAKAO_JS_KEY__` 주입 후에만 동작(로컬·검증은 오프라인 지도 폴백). 실기기 회전/마커 확인 필요.
