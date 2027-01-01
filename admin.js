@@ -1,0 +1,2611 @@
+/* ══════════════════════════════════════════════════════════════════════════
+   초록불 지도 · 관리자 콘솔 (kr-signal-admin) — admin.js
+   · 보안 게이트: Supabase Auth 로그인 + signal_moderators 권한 확인(RLS) 전에는
+     어떤 운영 데이터도 요청하지 않습니다. (fail-closed)
+   · 실데이터 모드: support_tickets · signal_comments · signal_reports · signal_edits
+     Realtime(postgres_changes) 구독 → 목록·요약·신규 배지·토스트 즉시 갱신
+   · 데모 미리보기: ENABLE_DEMO_PREVIEW 플래그로 실제 서버와 완전히 분리된 정적 샘플
+   · 지도·신호: 카카오맵(__KAKAO_JS_KEY__ 자리표시자) 또는 오프라인 지도 폴백
+     신호등 추가 · 수정 · 삭제 · 되돌리기(Undo 스택) · 변경 이력
+   · 작업 도우미 AI: 무료 로컬 규칙 기반 어시스턴트 (외부 API 호출 0회)
+   · 비밀번호·비밀 키는 코드에 하드코딩하지 않습니다. (공개 publishable 키만 사용)
+   ══════════════════════════════════════════════════════════════════════════ */
+(function () {
+  'use strict';
+
+  /* ── 배포 플래그 ─────────────────────────────────────────────────────────
+     실제 배포 시 ENABLE_DEMO_PREVIEW = false 로 바꾸면
+     "미리보기(데모 데이터)" 버튼과 #demo 진입이 완전히 막힙니다. */
+  var ENABLE_DEMO_PREVIEW = false;
+  /* 배포 호스트 안전장치 — 로컬(localhost · 127.0.0.1 · ::1)이 아니면 플래그와 무관하게 데모 진입을 막습니다.
+     프로덕션 빌드에서는 ENABLE_DEMO_PREVIEW = false 로 바꾸는 것이 1차 규칙이고, 이 가드는 2차 방어선입니다. */
+  var IS_LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(String(location.hostname || ''));
+  var DEMO_ALLOWED = ENABLE_DEMO_PREVIEW && IS_LOCAL_HOST;
+
+  var MAX_LOGIN_FAILS = 5;
+  var LOGIN_LOCK_MS = 30000;
+  var TABLES = ['support_tickets', 'signal_comments', 'signal_reports', 'signal_edits'];
+  var TICKET_TYPES = ['신호 위치·누락', '시간 오차', 'API 잠금 신호 오류', '댓글·악용 신고', '기능 건의'];
+  var STATUS_LABEL = { open: '접수', in_review: '처리 중', resolved: '완료', closed: '종료' };
+  var STATUS_ORDER = ['open', 'in_review', 'resolved', 'closed'];
+  var TYPE_CLASS = { '신호 위치·누락': 'type-loc', '시간 오차': 'type-time', 'API 잠금 신호 오류': 'type-api', '댓글·악용 신고': 'type-abuse', '기능 건의': 'type-idea' };
+  var MOD_LABEL = { visible: '공개', hidden_pending_review: '검토 대기', removed: '숨김 확정' };
+  var TABS = {
+    tickets: { title: '문의·제보', panel: 'panel-tickets' },
+    comments: { title: '댓글·신고', panel: 'panel-comments' },
+    edits: { title: '최근 보정', panel: 'panel-edits' },
+    map: { title: '지도·신호', panel: 'panel-map' },
+    stats: { title: '통계·잠금', panel: 'panel-stats' }
+  };
+  var TYPE_LABEL = { crosswalk: '횡단보도', signal: '교차로', osm: 'OSM' };
+  var HIST_LABEL = { add: '추가', edit: '수정', delete: '삭제', restore: '복구', undo: '되돌리기' };
+  var UNDO_KIND = { add: '추가', edit: '수정', delete: '삭제' };
+
+  var CFG = { url: '', key: '', valid: false, hasLib: false };
+
+  var State = {
+    mode: 'gate', user: null, role: '', sb: null, channel: null,
+    tab: 'tickets', filterType: 'all', filterComment: 'all',
+    tickets: [], comments: [], reports: [], edits: [], statesById: {}, prefixes: [], lockedIds: [],
+    index: null, indexError: '', loadError: '', loading: false,
+    unseen: { tickets: 0, comments: 0, edits: 0 },
+    newTickets: {}, newComments: {}, newEdits: {},
+    selectedTicketNo: null,
+    signals: [], selectedSignalId: null, formMode: 'edit',
+    undoStack: [], history: [], historyOpen: false, proposal: null,
+    pickPreview: null,
+    simSeq: 0,
+    loginFails: 0, loginLockUntil: 0, sessionTimer: null,
+    rt: { status: 'off', everConnected: false },
+    _prevSummary: null
+  };
+
+  var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '' };
+
+  var MapView = {
+    inited: false, mode: 'offline', container: null, domLayer: null,
+    center: { lat: 35.8752, lng: 127.1302 }, homeCenter: { lat: 35.8752, lng: 127.1302 },
+    zoomIdx: 3,
+    spans: [
+      { lat: 1.2, lng: 1.7 },
+      { lat: 0.5, lng: 0.7 },
+      { lat: 0.16, lng: 0.22 },
+      { lat: 0.026, lng: 0.034 },
+      { lat: 0.008, lng: 0.011 }
+    ],
+    kakao: null, kMap: null, kOverlays: [],
+    dragging: false, justDragged: false, dragStart: null,
+    picking: false
+  };
+
+  /* ══════════════════════════ 유틸 ══════════════════════════ */
+  function $(id) { return document.getElementById(id); }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtNum(n) { var v = Number(n); if (!isFinite(v)) return '0'; return v.toLocaleString('ko-KR'); }
+  function truncate(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+  function firstChar(s) { var t = String(s == null ? '' : s).trim(); return t ? t.charAt(0) : '?'; }
+  function hashCode(s) { var h = 0; s = String(s || ''); for (var i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; } return Math.abs(h); }
+  function ymdLocal(ts) { var d = new Date(ts); return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()); }
+  function dayKey(ts) { return ymdLocal(ts); }
+  function round5(n) { return Math.round(n * 100000) / 100000; }
+  function typeShort(t) { return t === 'signal' ? 'sg' : t === 'osm' ? 'osm' : 'cw'; }
+  function randCode(len) {
+    var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    var out = '';
+    try {
+      if (window.crypto && window.crypto.getRandomValues) {
+        var arr = new Uint32Array(len); window.crypto.getRandomValues(arr);
+        for (var i = 0; i < len; i++) out += chars.charAt(arr[i] % chars.length);
+        return out;
+      }
+    } catch (e) { /* fall through */ }
+    for (var j = 0; j < len; j++) out += chars.charAt(Math.floor(Math.random() * chars.length));
+    return out;
+  }
+  function fmtRel(iso) {
+    var t = new Date(iso).getTime();
+    if (!isFinite(t)) return '—';
+    var diff = Date.now() - t;
+    if (diff < 0) diff = 0;
+    var m = Math.floor(diff / 60000);
+    if (m < 1) return '방금 전';
+    if (m < 60) return m + '분 전';
+    var h = Math.floor(m / 60);
+    if (h < 24) return h + '시간 전';
+    var d = new Date(t), now = new Date();
+    if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    return d.getFullYear() + '. ' + (d.getMonth() + 1) + '. ' + d.getDate() + '.';
+  }
+  function fmtAbs(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function fmtClock() { var d = new Date(); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+
+  /* DOM 헬퍼 — 데이터는 언제나 text(textContent)로만 넣습니다 (XSS 방지).
+     html 은 코드에 박혀 있는 신뢰된 정적 SVG 아이콘에만 사용합니다. */
+  function el(tag, attrs, children) {
+    var n = document.createElement(tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+        var v = attrs[k];
+        if (v == null || v === false) continue;
+        if (k === 'class') n.className = v;
+        else if (k === 'text') n.textContent = v;
+        else if (k === 'html') n.innerHTML = v;
+        else if (k === 'dataset') { for (var d in v) { if (Object.prototype.hasOwnProperty.call(v, d)) n.dataset[d] = v[d]; } }
+        else if (k === 'on') { for (var ev in v) { if (Object.prototype.hasOwnProperty.call(v, ev)) n.addEventListener(ev, v[ev]); } }
+        else if (k === 'attrs') { for (var a in v) { if (Object.prototype.hasOwnProperty.call(v, a)) n.setAttribute(a, v[a]); } }
+        else if (k in n && k !== 'list' && k !== 'form') { try { n[k] = v; } catch (e) { n.setAttribute(k, v); } }
+        else n.setAttribute(k, v);
+      }
+    }
+    if (children != null) {
+      if (!Array.isArray(children)) children = [children];
+      children.forEach(function (c) {
+        if (c == null || c === false) return;
+        n.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+      });
+    }
+    return n;
+  }
+
+  var IC = {
+    inbox: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5V7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5v5"/><path d="M4 12.5h4.2l1.2 2.2h5.2l1.2-2.2H20v4A1.5 1.5 0 0 1 18.5 18h-13A1.5 1.5 0 0 1 4 16.5z"/></svg>',
+    chat: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.5h14A1.5 1.5 0 0 1 20.5 8v7a1.5 1.5 0 0 1-1.5 1.5h-7.2L7 20v-3.5H5A1.5 1.5 0 0 1 3.5 15V8A1.5 1.5 0 0 1 5 6.5z"/><path d="M8 10.5h8M8 13.2h5"/></svg>',
+    sliders: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M4 12h5M13 12h7"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/><circle cx="11" cy="12" r="2"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg>',
+    lockSm: '<svg viewBox="0 0 24 24" width="9" height="9" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></svg>',
+    pin: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s6.5-5.6 6.5-11a6.5 6.5 0 1 0-13 0C5.5 15.4 12 21 12 21z"/><circle cx="12" cy="10" r="2.3"/></svg>',
+    map: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4.5 3.5 6.8v12.7L9 17.2l6 2.3 5.5-2.3V4.5L15 6.8z"/><path d="M9 4.5v12.7M15 6.8v12.7"/></svg>',
+    warn: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5 21 19.5H3z"/><path d="M12 10v4.2M12 16.8v.2"/></svg>'
+  };
+
+  /* ── 토스트 ── */
+  function toast(msg, kind) {
+    var box = $('toasts'); if (!box) return;
+    var t = el('div', { class: 'toast' + (kind ? ' ' + kind : ''), attrs: { role: 'status' } }, [
+      el('i', { class: 'toast-dot' }), el('span', { text: String(msg) })
+    ]);
+    var done = false;
+    function dismiss() {
+      if (done) return; done = true;
+      t.classList.add('leaving');
+      setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 240);
+    }
+    t.addEventListener('click', dismiss);
+    box.appendChild(t);
+    while (box.children.length > 4) box.removeChild(box.firstChild);
+    setTimeout(dismiss, 4200);
+  }
+
+  function copyText(text, okMsg, failMsg) {
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text; ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed'; ta.style.left = '-9999px';
+        document.body.appendChild(ta); ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) toast(okMsg || ('복사됐어요 · ' + text), 'ok');
+        else toast(failMsg || '복사하지 못했어요. 길게 눌러 직접 복사해 주세요.', 'warn');
+      } catch (e) { toast(failMsg || '복사하지 못했어요.', 'warn'); }
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(String(text)).then(function () { toast(okMsg || ('복사됐어요 · ' + text), 'ok'); }, fallback);
+      } else fallback();
+    } catch (e) { fallback(); }
+  }
+
+  /* ══════════════════════════ 설정 · Supabase ══════════════════════════ */
+  function metaContent(name) {
+    var m = document.querySelector('meta[name="' + name + '"]');
+    return m ? String(m.content || '').trim() : '';
+  }
+  function readConfig() {
+    var url = '', key = '';
+    try { url = sessionStorage.getItem('kr_admin_sb_url') || ''; key = sessionStorage.getItem('kr_admin_sb_key') || ''; } catch (e) {}
+    if (!url) url = metaContent('supabase-url');
+    if (!key) key = metaContent('supabase-anon-key');
+    if (url.indexOf('__') >= 0) url = '';
+    if (key.indexOf('__') >= 0) key = '';
+    return { url: url, key: key };
+  }
+  function looksLikeSecretKey(key) {
+    if (!key) return false;
+    if (/service_role|sb_secret/i.test(key)) return true;
+    var parts = String(key).split('.');
+    if (parts.length === 3) {
+      try {
+        var b = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
+        var p = JSON.parse(b);
+        if (p && (p.role === 'service_role' || p.role === 'supabase_admin')) return true;
+      } catch (e) { /* not a jwt */ }
+    }
+    return false;
+  }
+  function applyConfig() {
+    var c = readConfig();
+    CFG.url = c.url; CFG.key = c.key;
+    CFG.hasLib = !!(window.supabase && window.supabase.createClient);
+    CFG.valid = /^https:\/\/[a-z0-9.-]+/i.test(c.url) && c.key.length > 20 && !looksLikeSecretKey(c.key);
+    var ep = $('gateEndpoint'); if (ep) ep.textContent = c.url ? (c.url + ' · 공개 키 ' + c.key.slice(0, 12) + '…') : '공개 Supabase 설정이 비어 있어요.';
+    return CFG.valid;
+  }
+  function initSupabase() {
+    applyConfig();
+    State.sb = null;
+    if (!CFG.valid || !CFG.hasLib) return false;
+    try {
+      State.sb = window.supabase.createClient(CFG.url, CFG.key, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false }
+      });
+      State.sb.auth.onAuthStateChange(function (ev) {
+        if (ev === 'SIGNED_OUT') {
+          if (State.mode === 'live') showGate({ message: '로그아웃됐어요. 다시 로그인해 주세요.', info: true });
+          else if ($('gateDenied') && !$('gateDenied').hidden) { State.user = null; showGate({ message: '로그아웃했어요. 관리자 계정으로 로그인해 주세요.', info: true }); }
+        }
+      });
+      return true;
+    } catch (e) { State.sb = null; return false; }
+  }
+
+  /* ══════════════════════════ 보안 게이트 ══════════════════════════ */
+  function updateDemoVisibility() { $('gateDemoWrap').hidden = !DEMO_ALLOWED; }
+
+  function showGateMsg(text, info) {
+    var msg = $('gateMsg');
+    msg.hidden = false;
+    msg.className = 'gate-msg' + (info ? ' info' : '');
+    msg.textContent = text;
+  }
+  function setGateBusy(busy) {
+    var b = $('gateSubmit');
+    b.disabled = !!busy;
+    b.textContent = busy ? '확인 중…' : '로그인';
+  }
+  function showGate(opts) {
+    opts = opts || {};
+    stopRealtime();
+    clearSessionTimer();
+    State.mode = 'gate';
+    State.loading = false;
+    document.body.dataset.mode = 'gate';
+    closeAI(true);
+    closeConfirmModal();
+    $('appView').hidden = true;
+    $('gateView').hidden = false;
+    $('gateChecking').hidden = !opts.checking;
+    if (opts.checking) $('gateCheckingText').textContent = opts.checkingText || '권한을 확인하고 있어요…';
+    var denied = !!opts.denied;
+    $('gateDenied').hidden = !denied;
+    if (denied) {
+      $('gateDeniedText').textContent = (opts.email ? opts.email + ' 계정은 ' : '이 계정은 ') +
+        'signal_moderators에 등록되어 있지 않아서 운영 데이터를 볼 수 없어요. 관리자 계정으로 다시 로그인하거나 아래 로그아웃 버튼을 눌러 주세요.';
+    }
+    $('gateForm').hidden = denied || !!opts.checking;
+    updateDemoVisibility();
+    if (opts.message) showGateMsg(opts.message, opts.info); else $('gateMsg').hidden = true;
+    setGateBusy(false);
+    if (denied) { try { $('gateLogoutBtn').focus(); } catch (e) {} }
+  }
+
+  function translateLoginError(err) {
+    var msg = String((err && (err.message || err.error_description)) || '');
+    var status = err && (err.status || err.statusCode);
+    if (status === 429 || /rate limit|too many/i.test(msg)) return '로그인 시도가 너무 많아요. 잠시 후 다시 시도해 주세요. (Supabase Auth 제한)';
+    if (/captcha/i.test(msg)) return '보안 확인(캡차)을 통과하지 못했어요. 다시 시도해 주세요.';
+    if (/invalid login credentials|invalid_credentials/i.test(msg)) return '이메일 또는 비밀번호가 올바르지 않아요.';
+    if (/email not confirmed/i.test(msg)) return '이메일 인증이 아직 완료되지 않았어요. 받은 메일함을 확인해 주세요.';
+    if (/failed to fetch|network/i.test(msg)) return '네트워크에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.';
+    if (/invalid.*email/i.test(msg)) return '이메일 형식을 확인해 주세요.';
+    return msg ? ('로그인하지 못했어요 · ' + msg) : '로그인하지 못했어요. 잠시 후 다시 시도해 주세요.';
+  }
+  function registerLoginFail() {
+    State.loginFails++;
+    if (State.loginFails >= MAX_LOGIN_FAILS) {
+      State.loginFails = 0;
+      State.loginLockUntil = Date.now() + LOGIN_LOCK_MS;
+    }
+  }
+  async function onGateSubmit(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    if (State.mode === 'live') return;
+    var now = Date.now();
+    if (now < State.loginLockUntil) {
+      showGateMsg('로그인 시도가 많아요. ' + Math.ceil((State.loginLockUntil - now) / 1000) + '초 뒤에 다시 시도해 주세요.', false);
+      return;
+    }
+    var email = $('gateEmail').value.trim();
+    var pw = $('gatePw').value;
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { showGateMsg('이메일 주소를 확인해 주세요.', false); return; }
+    if (!pw) { showGateMsg('비밀번호를 입력해 주세요.', false); return; }
+    if (!State.sb) { showGateMsg('Supabase 공개 설정을 확인할 수 없어요. 아래 "연결 대상"에서 공개 URL·키를 확인해 주세요.', false); return; }
+    setGateBusy(true);
+    var res;
+    try { res = await State.sb.auth.signInWithPassword({ email: email, password: pw }); }
+    catch (err) { res = { error: err }; }
+    setGateBusy(false);
+    if (res && res.error) {
+      registerLoginFail();
+      showGateMsg(translateLoginError(res.error), false);
+      if (Date.now() < State.loginLockUntil) {
+        showGateMsg(translateLoginError(res.error) + ' · 연속 실패가 많아 ' + (LOGIN_LOCK_MS / 1000) + '초 동안 로그인이 잠겨요.', false);
+      }
+      return;
+    }
+    State.loginFails = 0; State.loginLockUntil = 0;
+    $('gatePw').value = '';
+    var user = res && res.data && res.data.user ? res.data.user : null;
+    if (!user) { showGateMsg('로그인 응답을 확인하지 못했어요. 잠시 후 다시 시도해 주세요.', false); return; }
+    await verifyModerator(user);
+  }
+
+  async function verifyModerator(user) {
+    State.user = user;
+    showGate({ checking: true, checkingText: '관리자 권한을 확인하고 있어요…' });
+    var role = null, err = null;
+    try {
+      var res = await State.sb.from('signal_moderators').select('role').eq('user_id', user.id).maybeSingle();
+      if (res && res.error) err = res.error;
+      else role = res && res.data ? res.data.role : null;
+    } catch (e2) { err = e2; }
+    if (err) {
+      // fail-closed — 권한 테이블을 확인할 수 없으면 절대 들여보내지 않습니다.
+      try { await State.sb.auth.signOut(); } catch (e3) {}
+      State.user = null;
+      showGate({ message: '관리자 권한을 확인하지 못했어요. 관리자 테이블(signal_moderators)과 RLS 적용 여부를 확인해 주세요.' + (err.message ? ' (' + err.message + ')' : ''), info: false });
+      return;
+    }
+    if (!role) {
+      showGate({ denied: true, email: user.email || '' });
+      return;
+    }
+    await enterLive(user, role);
+  }
+
+  async function onDeniedLogout() {
+    try { if (State.sb) await State.sb.auth.signOut(); } catch (e) {}
+    State.user = null;
+    showGate({ message: '로그아웃했어요. 관리자 계정으로 로그인해 주세요.', info: true });
+  }
+
+  function onCfgApply() {
+    var url = $('cfgUrl').value.trim();
+    var key = $('cfgKey').value.trim();
+    if (looksLikeSecretKey(key)) { showGate({ message: '비밀(secret) 키는 브라우저에 넣을 수 없어요. 공개 publishable/anon 키만 입력해 주세요.', info: false }); return; }
+    if (url && !/^https:\/\/[a-z0-9.-]+/i.test(url)) { showGate({ message: 'Supabase URL은 https:// 로 시작해야 해요.', info: false }); return; }
+    try {
+      if (url) sessionStorage.setItem('kr_admin_sb_url', url); else sessionStorage.removeItem('kr_admin_sb_url');
+      if (key) sessionStorage.setItem('kr_admin_sb_key', key); else sessionStorage.removeItem('kr_admin_sb_key');
+    } catch (e) {}
+    if (!initSupabase()) { showGate({ message: '공개 URL·키를 확인해 주세요. (publishable 키는 20자 이상)', info: false }); return; }
+    State.user = null;
+    showGate({ message: '연결 설정을 바꿨어요. 이제 관리자 계정으로 로그인해 주세요.', info: true });
+  }
+  function onCfgReset() {
+    try { sessionStorage.removeItem('kr_admin_sb_url'); sessionStorage.removeItem('kr_admin_sb_key'); } catch (e) {}
+    $('cfgUrl').value = ''; $('cfgKey').value = '';
+    initSupabase();
+    showGate({ message: '기본 공개 설정으로 되돌렸어요.', info: true });
+  }
+
+  /* 세션 만료 감시 */
+  function clearSessionTimer() { if (State.sessionTimer) { clearTimeout(State.sessionTimer); State.sessionTimer = null; } }
+  function scheduleSessionWatch() {
+    clearSessionTimer();
+    if (State.mode !== 'live' || !State.sb) return;
+    Promise.resolve(State.sb.auth.getSession()).then(function (res) {
+      var s = res && res.data ? res.data.session : null;
+      if (!s) { handleSessionExpired(); return; }
+      if (s.expires_at) {
+        var ms = s.expires_at * 1000 - Date.now();
+        var delay = Math.min(Math.max(ms + 1200, 1000), 3600000);
+        State.sessionTimer = setTimeout(checkSessionAlive, delay);
+      }
+    }).catch(function () {});
+  }
+  async function checkSessionAlive() {
+    if (State.mode !== 'live' || !State.sb) return;
+    try {
+      var res = await State.sb.auth.getSession();
+      var s = res && res.data ? res.data.session : null;
+      if (!s || (s.expires_at && s.expires_at * 1000 < Date.now() - 5000)) { handleSessionExpired(); return; }
+      scheduleSessionWatch();
+    } catch (e) { handleSessionExpired(); }
+  }
+  function handleSessionExpired() {
+    if (State.mode !== 'live') return;
+    toast('세션이 만료됐어요. 다시 로그인해 주세요.', 'warn');
+    showGate({ message: '세션이 만료됐어요. 보안을 위해 다시 로그인해 주세요.', info: true });
+    try { if (State.sb) State.sb.auth.signOut(); } catch (e) {}
+  }
+  function isExpiredError(e) {
+    if (!e) return false;
+    var arr = Array.isArray(e) ? e : [e];
+    for (var i = 0; i < arr.length; i++) {
+      var x = arr[i]; var err = x && x.error ? x.error : x; if (!err) continue;
+      var code = String(err.code || '');
+      var msg = String(err.message || '');
+      if (err.status === 401 || code === 'PGRST301' || code === 'PGRST303' || /jwt expired|invalid jwt|token.*expired/i.test(msg)) return true;
+    }
+    return false;
+  }
+
+  /* ══════════════════════════ 앱 진입 · 종료 ══════════════════════════ */
+  function showApp() {
+    $('gateView').hidden = true;
+    $('appView').hidden = false;
+    document.body.dataset.mode = State.mode;
+    $('demoBanner').hidden = State.mode !== 'demo';
+    $('simBtn').hidden = State.mode !== 'demo';
+    if (State.mode === 'demo') {
+      if (DEMO_ALLOWED && location.hash !== '#demo') { try { history.replaceState(null, '', location.pathname + location.search + '#demo'); } catch (e) {} }
+    } else if (location.hash === '#demo') {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    }
+  }
+  function setupAccountUI() {
+    var name = '관리자', role = '', av = '관';
+    if (State.mode === 'demo') { name = '데모 미리보기'; role = '정적 샘플 · 서버 미연결'; av = '데'; }
+    else if (State.user) {
+      name = State.user.email || '관리자 계정';
+      role = State.role === 'admin' ? '관리자 · admin' : '관리자 · ' + (State.role || 'moderator');
+      av = firstChar(name);
+    }
+    $('accName').textContent = name; $('accName').title = name;
+    $('accRole').textContent = role;
+    $('accAvatar').textContent = av;
+    var label = State.mode === 'demo' ? '데모 미리보기 종료' : '로그아웃';
+    ['signOutBtn', 'exitBtnM'].forEach(function (id) {
+      var b = $(id); if (!b) return;
+      b.title = label; b.setAttribute('aria-label', label);
+    });
+  }
+  async function onLogoutClick() {
+    closeAI(true);
+    if (State.mode === 'demo') {
+      showGate({ message: '데모 미리보기를 종료했어요. 실제 데이터는 서버에 전송되지 않았어요.', info: true });
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+      return;
+    }
+    var sb = State.sb;
+    try { if (sb) await sb.auth.signOut(); } catch (e) {}
+    State.user = null;
+    showGate({ message: '로그아웃했어요. 관리자 계정으로 로그인해 주세요.', info: true });
+  }
+
+  async function enterLive(user, role) {
+    State.mode = 'live';
+    State.user = user; State.role = role;
+    State.loadError = ''; State.loading = true;
+    showApp();
+    setupAccountUI();
+    setRealtime('connecting');
+    renderAll();
+    scheduleSessionWatch();
+    await loadLiveData(false);
+    State.loading = false;
+    subscribeRealtime();
+    renderAll();
+  }
+
+  function enterDemo() {
+    if (!DEMO_ALLOWED) return;
+    stopRealtime();
+    clearSessionTimer();
+    State.mode = 'demo';
+    State.user = null; State.role = 'demo';
+    State.loadError = ''; State.loading = false;
+    State.newTickets = {}; State.newComments = {}; State.newEdits = {};
+    State.unseen = { tickets: 0, comments: 0, edits: 0 };
+    State.selectedTicketNo = null;
+    State.filterType = 'all'; State.filterComment = 'all';
+    State._prevSummary = null;
+    buildDemoData();
+    loadWorkspace();
+    showApp();
+    setRealtime('demo');
+    setupAccountUI();
+    State.tab = State.tab && TABS[State.tab] ? State.tab : 'tickets';
+    renderAll();
+    loadCoverage();
+  }
+
+  /* ══════════════════════════ 데이터 (데모 · 실서버) ══════════════════════════ */
+  function normalizeTicket(raw) {
+    raw = raw || {};
+    var st = String(raw.status || 'open');
+    if (!STATUS_LABEL[st]) st = 'open';
+    var type = String(raw.ticket_type || '');
+    if (!type) type = '기타';
+    return {
+      ticket_no: String(raw.ticket_no || ''),
+      ticket_type: type,
+      description: String(raw.description || ''),
+      signal_id: raw.signal_id ? String(raw.signal_id) : '',
+      region: raw.region ? String(raw.region) : '',
+      status: st,
+      created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString()
+    };
+  }
+  function normalizeComment(raw) {
+    raw = raw || {};
+    var ms = String(raw.moderation_status || 'visible');
+    if (['visible', 'hidden_pending_review', 'removed'].indexOf(ms) < 0) ms = 'visible';
+    return {
+      comment_id: raw.comment_id != null ? raw.comment_id : null,
+      signal_id: raw.signal_id ? String(raw.signal_id) : '',
+      author_id: raw.author_id ? String(raw.author_id) : '',
+      author_nick: raw.author_nick ? String(raw.author_nick) : '이웃',
+      body: String(raw.body || ''),
+      moderation_status: ms,
+      report_count: Math.max(0, Number(raw.report_count) || 0),
+      created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString()
+    };
+  }
+  function normalizeReport(raw) {
+    raw = raw || {};
+    return {
+      report_id: raw.report_id != null ? raw.report_id : null,
+      comment_id: raw.comment_id != null ? raw.comment_id : null,
+      signal_id: raw.signal_id ? String(raw.signal_id) : '',
+      reporter_id: raw.reporter_id ? String(raw.reporter_id) : '',
+      reason: raw.reason ? String(raw.reason) : '',
+      created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString()
+    };
+  }
+  function normalizeEdit(raw) {
+    raw = raw || {};
+    return {
+      edit_id: raw.edit_id != null ? raw.edit_id : null,
+      signal_id: raw.signal_id ? String(raw.signal_id) : '',
+      green_sec: Number(raw.green_sec) || 0,
+      warn_sec: Number(raw.warn_sec) || 0,
+      red_sec: Number(raw.red_sec) || 0,
+      phase: raw.phase === 'red' ? 'red' : 'green',
+      editor_nick: raw.editor_nick ? String(raw.editor_nick) : '이웃',
+      note: raw.note ? String(raw.note) : '',
+      created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+      confirmCount: raw.confirmCount != null ? Number(raw.confirmCount) : null
+    };
+  }
+
+  function buildDemoData() {
+    var now = Date.now();
+    function ago(min) { return new Date(now - min * 60000).toISOString(); }
+    function tno(min, code) { return 'KR-' + ymdLocal(now - min * 60000) + '-' + code; }
+
+    State.tickets = [
+      { ticket_no: tno(7, 'A7K2'), ticket_type: '신호 위치·누락', description: '에코시티 4차 상가 앞 횡단보도가 지도에 안 보여요. 어린이집 건너편이에요.', signal_id: '', region: '전북특별자치도 전주시 덕진구', status: 'open', created_at: ago(7) },
+      { ticket_no: tno(19, 'B3QX'), ticket_type: '시간 오차', description: '초록불이 24초쯤인데 앱에는 32초로 나와요. 두 번 쟀어요.', signal_id: 'cw-30200-91bd4e', region: '대전광역시 유성구', status: 'open', created_at: ago(19) },
+      { ticket_no: tno(34, 'C9MD'), ticket_type: 'API 잠금 신호 오류', description: '울산 삼산로 실시간 신호가 5분째 「연동 지연」으로만 떠요.', signal_id: 'api-ulsan-demo-1', region: '울산광역시 남구', status: 'open', created_at: ago(34) },
+      { ticket_no: tno(52, 'D2RF'), ticket_type: '댓글·악용 신고', description: '같은 사람이 같은 교차로에 광고성 글을 여러 번 올려요.', signal_id: 'sg-28237-77aa10', region: '인천광역시 남동구', status: 'in_review', created_at: ago(52) },
+      { ticket_no: tno(95, 'E8TN'), ticket_type: '기능 건의', description: '숨김 처리한 제보를 다시 확인할 수 있는 목록이 있으면 좋겠어요.', signal_id: '', region: '전북특별자치도 전주시 덕진구', status: 'in_review', created_at: ago(95) },
+      { ticket_no: tno(180, 'F4WP'), ticket_type: '시간 오차', description: '신호 주기가 바뀐 것 같아 다시 쟀어요. 28/6/62로 맞췄어요.', signal_id: 's-132', region: '전북특별자치도 전주시 덕진구', status: 'resolved', created_at: ago(180) },
+      { ticket_no: tno(300, 'G6HC'), ticket_type: '신호 위치·누락', description: '사당역 4번 출구 앞 신호등 위치가 20m 정도 어긋나요.', signal_id: 'sg-11590-3c0f2a', region: '서울특별시 동작구', status: 'resolved', created_at: ago(300) },
+      { ticket_no: tno(360, 'H5ZJ'), ticket_type: '기능 건의', description: '지도에서 즐겨찾기한 신호만 모아 보는 화면이 있으면 좋겠어요.', signal_id: '', region: '충청남도 천안시', status: 'open', created_at: ago(360) },
+      { ticket_no: tno(1560, 'J7VB'), ticket_type: '신호 위치·누락', description: '<img src=x onerror="window.__xssTicket=1"> 위치가 잘못 표시돼요', signal_id: 'cw-11590-0a9b7c', region: '서울특별시 동작구', status: 'resolved', created_at: ago(1560) }
+    ].map(normalizeTicket);
+
+    State.comments = [
+      { comment_id: 101, signal_id: 'c-6435', author_id: 'demo-u-101', author_nick: '에코시티주민', body: '앱 만든 사람이 데이터 대충 넣은 듯 ㅋㅋ 믿지 마세요', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(12) },
+      { comment_id: 102, signal_id: 'cw-30200-91bd4e', author_id: 'demo-u-102', author_nick: '테스트계정', body: '카톡 문의 주시면 빠르게 답장해요', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(26) },
+      { comment_id: 103, signal_id: 'sg-11590-3c0f2a', author_id: 'demo-u-103', author_nick: '<svg/onload=__x1=1>', body: '<img src=x onerror="window.__xssComment=1"> 신호 이상', moderation_status: 'hidden_pending_review', report_count: 3, created_at: ago(40) },
+      { comment_id: 104, signal_id: 'cw-30200-91bd4e', author_id: 'demo-u-104', author_nick: '유성구러버', body: '유성구 이 교차로 빨강이 생각보다 길어요', moderation_status: 'visible', report_count: 1, created_at: ago(64) },
+      { comment_id: 105, signal_id: 'sg-11590-3c0f2a', author_id: 'demo-u-105', author_nick: '동작구산책', body: '사당역 4번 출구 쪽 점멸이 6초 정도예요', moderation_status: 'visible', report_count: 0, created_at: ago(130) },
+      { comment_id: 106, signal_id: 'c-6435', author_id: 'demo-u-106', author_nick: '송천동주민', body: '에코시티 중앙공원 앞 초록 29초 찍었어요', moderation_status: 'visible', report_count: 0, created_at: ago(240) },
+      { comment_id: 107, signal_id: 'cw-28185-2f7b1c', author_id: 'demo-u-107', author_nick: '광고봇', body: '부업으로 하루 20만원 버는 법 알려드려요', moderation_status: 'removed', report_count: 4, created_at: ago(1320) }
+    ].map(normalizeComment);
+
+    var rpts = [];
+    function addReports(cid, sig, count, reasons, startMin) {
+      for (var i = 0; i < count; i++) {
+        rpts.push({
+          report_id: 900 + rpts.length, comment_id: cid, signal_id: sig,
+          reporter_id: 'demo-r-' + cid + '-' + i, reason: reasons[i % reasons.length],
+          created_at: ago(Math.max(1, startMin - i * 2))
+        });
+      }
+    }
+    addReports(101, 'c-6435', 3, ['허위 정보·근거 없는 비방', '허위 정보', '비방'], 10);
+    addReports(102, 'cw-30200-91bd4e', 3, ['광고·도배'], 24);
+    addReports(103, 'sg-11590-3c0f2a', 3, ['스팸·홍보'], 38);
+    addReports(104, 'cw-30200-91bd4e', 1, ['의견 불일치'], 60);
+    addReports(107, 'cw-28185-2f7b1c', 4, ['광고·도배', '광고·도배', '스팸·홍보', '광고·도배'], 1300);
+    State.reports = rpts.map(normalizeReport);
+
+    State.edits = [
+      { edit_id: 510, signal_id: 'c-6435', green_sec: 28, warn_sec: 6, red_sec: 62, editor_nick: '송천동주민', note: '초록 12초 구간에서 측정', created_at: ago(3), confirmCount: 4 },
+      { edit_id: 509, signal_id: 's-132', green_sec: 31, warn_sec: 8, red_sec: 70, editor_nick: '에코시티러버', note: '', created_at: ago(9), confirmCount: 2 },
+      { edit_id: 508, signal_id: 'cw-30200-91bd4e', green_sec: 25, warn_sec: 5, red_sec: 58, editor_nick: '유성구러버', note: '전광판 숫자 직접 입력', created_at: ago(16), confirmCount: 1 },
+      { edit_id: 507, signal_id: 'sg-11590-3c0f2a', green_sec: 24, warn_sec: 6, red_sec: 58, editor_nick: '동작구산책', note: '', created_at: ago(27), confirmCount: 1 },
+      { edit_id: 506, signal_id: 'cw-30200-91bd4e', green_sec: 5, warn_sec: 3, red_sec: 5, editor_nick: '테스트계정', note: '아무 값이나 넣어 봤어요', created_at: ago(41), confirmCount: 1 },
+      { edit_id: 505, signal_id: 'c-6435', green_sec: 29, warn_sec: 6, red_sec: 62, editor_nick: '송천동주민', note: '', created_at: ago(70), confirmCount: 4 },
+      { edit_id: 504, signal_id: 'sg-11590-3c0f2a', green_sec: 178, warn_sec: 60, red_sec: 295, editor_nick: '밤산책', note: '잘못 눌렀어요', created_at: ago(140), confirmCount: 1 },
+      { edit_id: 503, signal_id: 'cw-30200-91bd4e', green_sec: 26, warn_sec: 5, red_sec: 59, editor_nick: '유성구러버', note: '', created_at: ago(264), confirmCount: 2 },
+      { edit_id: 502, signal_id: 'sg-11590-3c0f2a', green_sec: 22, warn_sec: 5, red_sec: 55, editor_nick: '서울워커', note: '', created_at: ago(540), confirmCount: 3 },
+      { edit_id: 501, signal_id: 's-132', green_sec: 31, warn_sec: 8, red_sec: 70, editor_nick: '에코시티러버', note: '', created_at: ago(1560), confirmCount: 2 }
+    ].map(normalizeEdit);
+
+    State.statesById = {};
+    State.edits.forEach(function (e) {
+      if (!State.statesById[e.signal_id]) State.statesById[e.signal_id] = { id: e.signal_id, confirm_count: e.confirmCount };
+    });
+
+    State.prefixes = [
+      { prefix: 'api-ulsan-', source: '행안부 15157604 실시간 신호잔여시간(울산 C-ITS)', reason: '공식 실시간 API 연동 신호 · 수동 보정 금지', active: true },
+      { prefix: 'api-seoul-', source: '서울 T-Data V2X 실시간 신호', reason: '공식 실시간 API 연동 신호 · 수동 보정 금지', active: true },
+      { prefix: 'api-gyeongchal-', source: '경찰청 15159340 TOD(인천·대전·대구)', reason: '공식 실시간 API 연동 신호 · 수동 보정 금지', active: true },
+      { prefix: 'api-', source: '공식 실시간 API 연동 신호(전체 접두사)', reason: '공식 실시간 API 연동 신호 · 수동 보정 금지', active: true }
+    ];
+    State.lockedIds = [];
+  }
+
+  async function loadLiveData(silent) {
+    if (State.mode !== 'live' || !State.sb) return;
+    var sb = State.sb;
+    if (!silent) { State.loadError = ''; State.loading = true; renderLoadBanner(); }
+    try {
+      var results = await Promise.all([
+        sb.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(300),
+        sb.from('signal_comments').select('*').order('created_at', { ascending: false }).limit(300),
+        sb.from('signal_reports').select('*').order('created_at', { ascending: false }).limit(500),
+        sb.from('signal_edits').select('*').order('created_at', { ascending: false }).limit(100),
+        sb.from('locked_signal_prefixes').select('*').order('prefix', { ascending: true }),
+        sb.from('locked_signal_ids').select('*').order('id', { ascending: true })
+      ]);
+      if (isExpiredError(results)) { handleSessionExpired(); return; }
+      var names = ['문의(support_tickets)', '댓글(signal_comments)', '신고(signal_reports)', '보정(signal_edits)', '잠금 접두사(locked_signal_prefixes)'];
+      var fatal = [];
+      for (var i = 0; i < 5; i++) {
+        if (results[i] && results[i].error) fatal.push(names[i] + ' — ' + (results[i].error.message || results[i].error.code || '오류'));
+      }
+      if (fatal.length) {
+        State.loadError = '데이터를 불러오지 못했어요 · ' + fatal[0] + (fatal.length > 1 ? ' 외 ' + (fatal.length - 1) + '건' : '');
+        State.loading = false;
+        renderLoadBanner();
+        return;
+      }
+      State.tickets = (results[0].data || []).map(normalizeTicket).filter(function (t) { return !!t.ticket_no; });
+      State.comments = (results[1].data || []).map(normalizeComment);
+      State.reports = (results[2].data || []).map(normalizeReport);
+      State.edits = (results[3].data || []).map(normalizeEdit);
+      State.prefixes = Array.isArray(results[4].data) ? results[4].data : [];
+      State.lockedIds = (results[5] && !results[5].error && Array.isArray(results[5].data)) ? results[5].data : [];
+      await loadStatesForEdits();
+      State.loadError = '';
+    } catch (e) {
+      if (isExpiredError(e)) { handleSessionExpired(); return; }
+      State.loadError = '데이터를 불러오지 못했어요 · ' + (e && e.message ? e.message : '네트워크 오류');
+    }
+    State.loading = false;
+    renderLoadBanner();
+    if (!silent) renderAll();
+  }
+  async function loadStatesForEdits() {
+    var ids = [];
+    State.edits.forEach(function (e) { if (e.signal_id && ids.indexOf(e.signal_id) < 0) ids.push(e.signal_id); });
+    ids = ids.slice(0, 80);
+    if (!ids.length) { State.statesById = {}; return; }
+    try {
+      var r = await State.sb.from('signal_states').select('id,confirm_count,updated_at').in('id', ids);
+      if (r && !r.error && Array.isArray(r.data)) {
+        var m = {}; r.data.forEach(function (row) { m[row.id] = row; });
+        State.statesById = m;
+      }
+    } catch (e) { /* 신뢰도 표시는 기본값(1명)으로 폴백 */ }
+  }
+  function loadCoverage() {
+    State.index = null; State.indexError = '';
+    try {
+      fetch('data/index.json', { cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).then(function (j) {
+        State.index = j;
+        if (State.tab === 'stats') renderStats();
+        renderSecBar(); renderSummary();
+      }).catch(function () {
+        State.indexError = '커버리지 통계(data/index.json)를 불러오지 못했어요.';
+        if (State.tab === 'stats') renderStats();
+      });
+    } catch (e) { State.indexError = '커버리지 통계(data/index.json)를 불러오지 못했어요.'; }
+  }
+
+  function renderLoadBanner() {
+    var b = $('loadBanner'); if (!b) return;
+    b.textContent = '';
+    if (!State.loadError) { b.hidden = true; return; }
+    b.hidden = false;
+    b.appendChild(el('span', { text: State.loadError }));
+    b.appendChild(el('button', { class: 'btn ghost sm', type: 'button', text: '다시 시도', on: { click: function () { onRefresh(); } } }));
+  }
+
+  /* ══════════════════════════ 실시간(Realtime) ══════════════════════════ */
+  function setRealtime(status) {
+    State.rt.status = status;
+    var map = {
+      off: ['연결 확인 중', '실시간 연결 상태를 확인하고 있어요'],
+      connecting: ['실시간 연결 중…', 'Realtime 채널을 여는 중이에요'],
+      connected: ['실시간 연결됨', '4개 테이블 실시간 구독 중 (문의·댓글·신고·보정)'],
+      error: ['실시간 재연결 중…', '연결이 끊겨 자동으로 다시 연결하고 있어요'],
+      closed: ['실시간 연결 끊김', '실시간 채널이 닫혔어요 · 새로고침해 주세요'],
+      demo: ['데모 · 실시간 시뮬레이션', '데모 모드 · 서버 미연결 (시뮬레이션 버튼으로 수신 테스트)']
+    };
+    var m = map[status] || map.off;
+    var pill = $('rtPill'), text = $('rtText'), conn = $('sbConn'), sbText = $('sbRtText'), sbSub = $('sbRtSub');
+    if (pill) pill.dataset.rt = status;
+    if (text) text.textContent = m[0];
+    if (conn) conn.dataset.rt = status;
+    if (sbText) sbText.textContent = m[0];
+    if (sbSub) sbSub.textContent = m[1];
+    document.body.dataset.rt = status;
+  }
+  function stopRealtime() {
+    var ch = State.channel;
+    State.channel = null;
+    if (ch && State.sb) { try { State.sb.removeChannel(ch); } catch (e) {} }
+    State.rt.everConnected = false;
+    setRealtime('off');
+  }
+  function subscribeRealtime() {
+    if (State.mode !== 'live' || !State.sb) return;
+    if (State.channel) { try { State.sb.removeChannel(State.channel); } catch (e) {} State.channel = null; }
+    setRealtime('connecting');
+    try {
+      /* private: true — Realtime Authorization(realtime.messages RLS)으로 관리자만 구독
+         (admin_rls.sql 7-b 정책 + postgres_changes 자체는 원본 테이블 SELECT RLS 를 따름) */
+      var ch = State.sb.channel('kr-signal-admin-live', { config: { private: true } });
+      TABLES.forEach(function (table) {
+        ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: table }, function (payload) {
+          handleRealtime(table, payload);
+        });
+      });
+      State.channel = ch;
+      ch.subscribe(function (status) {
+        if (State.mode !== 'live' || State.channel !== ch) return;
+        if (status === 'SUBSCRIBED') {
+          var recovering = State.rt.status === 'error' || State.rt.status === 'closed';
+          setRealtime('connected');
+          if (State.rt.everConnected && recovering) {
+            toast('실시간 연결이 복구됐어요 · 최신 데이터를 다시 확인할게요', 'ok');
+            loadLiveData(true);
+          }
+          State.rt.everConnected = true;
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setRealtime('error');
+        } else if (status === 'CLOSED') {
+          setRealtime('closed');
+        }
+      });
+    } catch (e) { setRealtime('error'); }
+  }
+  function handleRealtime(table, payload) {
+    if (State.mode !== 'live') return;
+    var ev = (payload && (payload.eventType || payload.event_type)) || 'INSERT';
+    var row = (payload && payload.new) || {};
+    var old = (payload && payload.old) || {};
+    if (table === 'support_tickets') {
+      if (ev === 'INSERT') ingestTicket(row, 'realtime');
+      else if (ev === 'UPDATE') mergeTicket(row, 'realtime');
+      else if (ev === 'DELETE' && old.ticket_no) { State.tickets = State.tickets.filter(function (t) { return t.ticket_no !== old.ticket_no; }); renderAll(); }
+    } else if (table === 'signal_comments') {
+      if (ev === 'INSERT') ingestComment(row, 'realtime');
+      else if (ev === 'UPDATE') mergeComment(row, 'realtime');
+      else if (ev === 'DELETE' && old.comment_id != null) { State.comments = State.comments.filter(function (c) { return String(c.comment_id) !== String(old.comment_id); }); renderAll(); }
+    } else if (table === 'signal_reports') {
+      if (ev === 'INSERT') ingestReport(row, 'realtime');
+      else if (ev === 'DELETE' && old.report_id != null) { State.reports = State.reports.filter(function (r2) { return String(r2.report_id) !== String(old.report_id); }); renderAll(); }
+    } else if (table === 'signal_edits') {
+      if (ev === 'INSERT') ingestEdit(row, 'realtime');
+    }
+  }
+
+  function ingestTicket(raw, source) {
+    var t = normalizeTicket(raw);
+    if (!t.ticket_no) return;
+    var idx = State.tickets.findIndex(function (x) { return x.ticket_no === t.ticket_no; });
+    if (idx >= 0) { State.tickets[idx] = t; renderAll(); return; }
+    State.tickets.unshift(t);
+    State.newTickets[t.ticket_no] = true;
+    if (State.tab !== 'tickets') State.unseen.tickets++;
+    if (source === 'sim') toast('실시간 수신(시뮬레이션) · 새 문의 ' + t.ticket_no + ' · ' + t.ticket_type, 'info');
+    else toast('실시간 수신 · 새 문의 ' + t.ticket_no + ' · ' + t.ticket_type, 'info');
+    renderAll();
+  }
+  function mergeTicket(raw) {
+    var t = normalizeTicket(raw);
+    if (!t.ticket_no) return;
+    var idx = State.tickets.findIndex(function (x) { return x.ticket_no === t.ticket_no; });
+    if (idx < 0) { ingestTicket(raw, 'realtime'); return; }
+    var prev = State.tickets[idx];
+    State.tickets[idx] = t;
+    if (prev.status !== t.status) toast('문의 상태 변경 · ' + t.ticket_no + ' → ' + (STATUS_LABEL[t.status] || t.status), 'info');
+    renderAll();
+  }
+  function ingestComment(raw) {
+    var c = normalizeComment(raw);
+    if (c.comment_id == null) return;
+    var idx = State.comments.findIndex(function (x) { return String(x.comment_id) === String(c.comment_id); });
+    if (idx >= 0) { mergeComment(raw); return; }
+    State.comments.unshift(c);
+    State.newComments[c.comment_id] = true;
+    if (State.tab !== 'comments') State.unseen.comments++;
+    if (c.moderation_status === 'hidden_pending_review') toast('실시간 수신 · 새 댓글 ' + (c.author_nick || '이웃') + ' · 검토 대기', 'warn');
+    else toast('실시간 수신 · 새 댓글 ' + (c.author_nick || '이웃'), 'info');
+    renderAll();
+  }
+  function mergeComment(raw) {
+    var c = normalizeComment(raw);
+    if (c.comment_id == null) return;
+    var idx = State.comments.findIndex(function (x) { return String(x.comment_id) === String(c.comment_id); });
+    if (idx < 0) { ingestComment(raw); return; }
+    var prev = State.comments[idx];
+    State.comments[idx] = c;
+    if (prev.moderation_status === 'visible' && c.moderation_status === 'hidden_pending_review') {
+      if (State.tab !== 'comments') State.unseen.comments++;
+      toast('신고 누적으로 댓글이 숨겨졌어요 · 검토 대기 (' + (c.author_nick || '이웃') + ')', 'warn');
+    }
+    renderAll();
+  }
+  function ingestReport(raw) {
+    var r = normalizeReport(raw);
+    if (r.report_id == null) return;
+    if (State.reports.some(function (x) { return String(x.report_id) === String(r.report_id); })) return;
+    State.reports.push(r);
+    if (r.comment_id != null) {
+      var idx = State.comments.findIndex(function (c) { return String(c.comment_id) === String(r.comment_id); });
+      if (idx >= 0) {
+        var cnt = State.reports.filter(function (x) { return String(x.comment_id) === String(r.comment_id); }).length;
+        if (cnt > State.comments[idx].report_count) State.comments[idx].report_count = cnt;
+      }
+    }
+    toast('실시간 수신 · 새 신고 접수 (' + (r.reason || '사유 미입력') + ')', 'warn');
+    renderAll();
+  }
+  function ingestEdit(raw) {
+    var e = normalizeEdit(raw);
+    if (e.edit_id == null) return;
+    if (State.edits.some(function (x) { return String(x.edit_id) === String(e.edit_id); })) return;
+    State.edits.unshift(e);
+    State.newEdits[e.edit_id] = true;
+    if (State.tab !== 'edits') State.unseen.edits++;
+    var reasons = detectAnomaly(e);
+    toast('실시간 수신 · 새 보정 · ' + (e.editor_nick || '이웃') + ' · ' + e.signal_id + (reasons.length ? ' · 이상값 의심' : ''), reasons.length ? 'warn' : 'info');
+    renderAll();
+  }
+
+  /* ══════════════════════════ 렌더링 ══════════════════════════ */
+  function detectAnomaly(e) {
+    var out = [];
+    var g = Number(e.green_sec), w = Number(e.warn_sec), r = Number(e.red_sec);
+    var cycle = g + w + r;
+    if (!isFinite(g) || g < 8 || g > 90) out.push('초록 ' + g + '초(권장 8~90초)');
+    if (!isFinite(r) || r < 15 || r > 180) out.push('빨강 ' + r + '초(권장 15~180초)');
+    if (!isFinite(w) || w < 3 || w > 20) out.push('점멸 ' + w + '초(권장 3~20초)');
+    if (cycle < 30 || cycle > 240) out.push('주기 ' + cycle + '초(권장 30~240초)');
+    return out;
+  }
+  function confirmOf(e) {
+    var row = State.statesById && State.statesById[e.signal_id];
+    if (row && row.confirm_count != null) return Math.max(1, Number(row.confirm_count) || 1);
+    if (e.confirmCount != null) return Math.max(1, Number(e.confirmCount) || 1);
+    return 1;
+  }
+  function confidenceMeta(n) {
+    if (n >= 3) return { label: '높음', cls: 'conf-high' };
+    if (n === 2) return { label: '보통', cls: 'conf-mid' };
+    return { label: '낮음', cls: 'conf-low' };
+  }
+  function summaryData() {
+    var tOpen = 0, tReview = 0, tDone = 0;
+    State.tickets.forEach(function (t) {
+      if (t.status === 'open') tOpen++;
+      else if (t.status === 'in_review') tReview++;
+      else tDone++;
+    });
+    var cPending = 0;
+    State.comments.forEach(function (c) { if (c.moderation_status === 'hidden_pending_review') cPending++; });
+    var anomaly = 0, today = 0, last24 = 0;
+    var now = Date.now(), todayK = dayKey(now);
+    State.edits.forEach(function (e) {
+      if (detectAnomaly(e).length) anomaly++;
+      var t = new Date(e.created_at).getTime();
+      if (dayKey(t) === todayK) today++;
+      if (now - t >= 0 && now - t < 86400000) last24++;
+    });
+    var lockPrefix = State.prefixes.filter(function (p) { return p.active !== false; }).length;
+    var lockIds = State.lockedIds.filter(function (p) { return p.active !== false; }).length;
+    return {
+      pendingTickets: tOpen + tReview, tOpen: tOpen, tInReview: tReview, tDone: tDone,
+      cPending: cPending, reportsTotal: State.reports.length,
+      anomaly: anomaly, today: today, last24: last24,
+      lockPrefix: lockPrefix, lockIds: lockIds, locks: lockPrefix + lockIds
+    };
+  }
+
+  function renderAll() {
+    if (State.mode === 'gate') return;
+    renderNav();
+    renderSummary();
+    renderSecBar();
+    renderActivePanel();
+    renderLoadBanner();
+    updateAI();
+  }
+
+  function renderNav() {
+    var s = summaryData();
+    Array.prototype.forEach.call(document.querySelectorAll('.nav-btn[data-tab], .tab-btn[data-tab]'), function (b) {
+      var on = b.getAttribute('data-tab') === State.tab;
+      b.classList.toggle('on', on);
+      if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    });
+    function setCount(id, n) { var nEl = $(id); if (!nEl) return; nEl.textContent = fmtNum(n); nEl.classList.toggle('zero', !n); }
+    setCount('navCountTickets', s.pendingTickets);
+    setCount('navCountComments', s.cPending);
+    setCount('tabBadgeTickets', s.pendingTickets);
+    setCount('tabBadgeComments', s.cPending);
+    function setDot(navId, tabId, n) {
+      var a = $(navId), b = $(tabId);
+      if (a) a.hidden = !n;
+      if (b) b.hidden = !n;
+    }
+    setDot('navDotTickets', 'tabDotTickets', State.unseen.tickets);
+    setDot('navDotComments', 'tabDotComments', State.unseen.comments);
+    setDot('navDotEdits', 'tabDotEdits', State.unseen.edits);
+  }
+
+  function renderSummary() {
+    var box = $('summaryCards'); if (!box) return;
+    var s = summaryData();
+    var prev = State._prevSummary || {};
+    var cards = [
+      { key: 'tickets', goto: 'tickets', tint: 'tint-blue', icon: IC.inbox, label: '미처리 문의', val: s.pendingTickets, unit: '건', sub: '접수 ' + s.tOpen + ' · 처리 중 ' + s.tInReview + ' · 완료 ' + s.tDone, unseen: State.unseen.tickets },
+      { key: 'comments', goto: 'comments', tint: 'tint-amber', icon: IC.chat, label: '검토 대기 댓글', val: s.cPending, unit: '건', sub: '신고 누적 ' + s.reportsTotal + '건 · 전체 댓글 ' + State.comments.length + '건', unseen: State.unseen.comments },
+      { key: 'edits', goto: 'edits', tint: 'tint-green', icon: IC.sliders, label: '오늘 보정 수', val: s.today, unit: '건', sub: '최근 24시간 ' + s.last24 + '건 · 이상값 ' + s.anomaly + '건', unseen: State.unseen.edits },
+      { key: 'locks', goto: 'stats', tint: 'tint-indigo', icon: IC.lock, label: 'API 잠금 신호', val: s.locks, unit: '개', sub: '접두사 ' + s.lockPrefix + ' · 개별 ID ' + s.lockIds, unseen: 0 }
+    ];
+    var next = {};
+    box.textContent = '';
+    cards.forEach(function (c) {
+      next[c.key] = c.val;
+      var bumped = prev[c.key] !== undefined && prev[c.key] !== c.val;
+      var valKids = [el('span', { text: fmtNum(c.val) }), el('span', { class: 'unit', text: c.unit })];
+      if (c.unseen > 0) valKids.push(el('span', { class: 'stat-new', text: '신규 +' + c.unseen }));
+      box.appendChild(el('button', {
+        class: 'stat-card' + (bumped ? ' bump' : ''), type: 'button',
+        dataset: { goto: c.goto },
+        attrs: { 'aria-label': c.label + ' ' + c.val + c.unit + ' · ' + TABS[c.goto].title + ' 탭 열기' },
+        on: { click: function () { switchTab(c.goto); } }
+      }, [
+        el('div', { class: 'stat-top' }, [el('span', { class: 'stat-ico ' + c.tint, html: c.icon }), el('span', { text: c.label })]),
+        el('div', { class: 'stat-val' }, valKids),
+        el('div', { class: 'stat-sub', text: c.sub })
+      ]));
+    });
+    State._prevSummary = next;
+  }
+
+  function renderSecBar() {
+    var s = summaryData();
+    var t = TABS[State.tab] || TABS.tickets;
+    var sub = '';
+    if (State.tab === 'tickets') sub = '접수 ' + State.tickets.length + '건 · 미처리 ' + s.pendingTickets + '건';
+    else if (State.tab === 'comments') sub = '검토 대기 ' + s.cPending + '건 · 신고 ' + s.reportsTotal + '건';
+    else if (State.tab === 'edits') sub = '최근 보정 ' + State.edits.length + '건 · 이상값 의심 ' + s.anomaly + '건';
+    else if (State.tab === 'map') sub = '작업 신호 ' + activeSignals().length + '개' + (deletedSignals().length ? ' · 삭제됨 ' + deletedSignals().length + '개' : '') + ' · 되돌리기 ' + State.undoStack.length + '단계';
+    else if (State.tab === 'stats') sub = (State.index ? '시도 ' + (State.index.coverageBySido || []).length + '곳' : '커버리지 불러오는 중') + ' · 잠금 규칙 ' + s.locks + '개';
+    $('secTitle').textContent = t.title;
+    $('secSub').textContent = sub;
+    $('simBtn').hidden = State.mode !== 'demo';
+    Object.keys(TABS).forEach(function (k) {
+      var p = $(TABS[k].panel); if (p) p.hidden = k !== State.tab;
+    });
+  }
+
+  function renderActivePanel() {
+    if (State.tab === 'tickets') renderTickets();
+    else if (State.tab === 'comments') renderComments();
+    else if (State.tab === 'edits') renderEdits();
+    else if (State.tab === 'map') renderMapPanel();
+    else if (State.tab === 'stats') renderStats();
+  }
+
+  function switchTab(tab) {
+    if (!TABS[tab] || State.mode === 'gate') return;
+    State.tab = tab;
+    if (tab === 'tickets') State.unseen.tickets = 0;
+    if (tab === 'comments') State.unseen.comments = 0;
+    if (tab === 'edits') State.unseen.edits = 0;
+    if (tab === 'map') { ensureMapInit(); }
+    renderAll();
+    if (tab === 'map') { MapView.render(); }
+  }
+
+  /* ── ① 문의·제보 ── */
+  function buildChipRow(container, items, active, onPick) {
+    container.textContent = '';
+    items.forEach(function (it) {
+      container.appendChild(el('button', {
+        class: 'chip' + (it.value === active ? ' on' : ''), type: 'button',
+        dataset: { type: it.value }, attrs: { 'aria-pressed': it.value === active ? 'true' : 'false' },
+        on: { click: function () { onPick(it.value); } }
+      }, [el('span', { text: it.label }), el('span', { class: 'cnum', text: fmtNum(it.count) })]));
+    });
+  }
+  function renderTickets() {
+    var all = State.tickets;
+    var typeItems = [{ value: 'all', label: '전체', count: all.length }];
+    TICKET_TYPES.forEach(function (t) {
+      typeItems.push({ value: t, label: t, count: all.filter(function (x) { return x.ticket_type === t; }).length });
+    });
+    buildChipRow($('ticketChips'), typeItems, State.filterType, function (v) {
+      State.filterType = v; renderTickets();
+    });
+    var list = $('ticketList'); list.textContent = '';
+    if (State.loading && State.mode === 'live' && !all.length) {
+      list.appendChild(el('div', { class: 'empty', text: '문의를 불러오는 중이에요…' }));
+      return;
+    }
+    var items = all.filter(function (t) { return State.filterType === 'all' || t.ticket_type === State.filterType; });
+    items = items.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
+    if (!items.length) {
+      list.appendChild(el('div', { class: 'empty', text: State.filterType === 'all' ? '아직 접수된 문의·제보가 없어요.' : '이 유형의 문의가 없어요. 다른 유형을 눌러 보세요.' }));
+      return;
+    }
+    items.forEach(function (t) { list.appendChild(buildTicketCard(t)); });
+  }
+  function metaSpan(iconHtml, text) {
+    var s = el('span', { class: 'meta-item' });
+    if (iconHtml) s.appendChild(el('span', { class: 'mi-ico', html: iconHtml }));
+    s.appendChild(el('span', { text: text }));
+    return s;
+  }
+  function buildTicketCard(t) {
+    var isNew = !!State.newTickets[t.ticket_no];
+    var sig = t.signal_id ? activeSignalById(t.signal_id) : null;
+    var sel = el('select', {
+      class: 'status-select status-' + t.status, dataset: { ticket: t.ticket_no },
+      attrs: { 'aria-label': t.ticket_no + ' 상태 변경' }
+    }, STATUS_ORDER.map(function (st) { return el('option', { value: st, text: STATUS_LABEL[st] }); }));
+    sel.value = t.status;
+    var top = el('div', { class: 'tc-top' }, [
+      el('span', { class: 'type-pill ' + (TYPE_CLASS[t.ticket_type] || 'type-loc'), text: t.ticket_type || '기타' }),
+      el('span', { class: 'ticket-no', text: t.ticket_no }),
+      isNew ? el('span', { class: 'new-pill', text: '신규' }) : null,
+      el('span', { class: 'tc-spacer' }),
+      sel
+    ]);
+    var meta = [];
+    meta.push(metaSpan(IC.pin, t.region || '지역 미지정'));
+    if (t.signal_id) {
+      meta.push(el('button', {
+        class: 'sig-chip', type: 'button', dataset: { copy: t.signal_id }, attrs: { title: '신호 ID 복사' },
+        on: { click: function () { copyText(t.signal_id, '신호 ID가 복사됐어요 · ' + t.signal_id); } }
+      }, [el('span', { text: t.signal_id }), el('span', { html: IC.copy })]));
+    }
+    if (sig) {
+      meta.push(el('button', {
+        class: 'map-jump-btn', type: 'button', attrs: { 'aria-label': '지도에서 ' + (sig.name || t.signal_id) + ' 보기' },
+        on: { click: function () { jumpToSignal(sig.id, t.ticket_no); } }
+      }, [el('span', { html: IC.map }), el('span', { text: '지도에서 보기' })]));
+    }
+    meta.push(el('span', { class: 'tc-time', text: fmtRel(t.created_at), attrs: { title: fmtAbs(t.created_at) } }));
+    return el('article', { class: 'ticket-card' + (isNew ? ' is-new' : ''), dataset: { ticket: t.ticket_no } }, [
+      top, el('p', { class: 'tc-desc', text: t.description }), el('div', { class: 'tc-meta' }, meta)
+    ]);
+  }
+  async function onTicketStatusChange(ticketNo, next, selectEl) {
+    var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+    if (!t) return;
+    var prev = t.status;
+    if (prev === next) return;
+    if (State.mode === 'demo') {
+      t.status = next;
+      toast('상태를 [' + STATUS_LABEL[next] + ']로 바꿨어요 · 데모(서버 미전송)', next === 'resolved' ? 'ok' : 'info');
+      renderAll();
+      return;
+    }
+    t.status = next; renderAll();
+    var res;
+    try { res = await State.sb.from('support_tickets').update({ status: next }).eq('ticket_no', ticketNo).select('*').maybeSingle(); }
+    catch (e) { res = { error: e }; }
+    if (!res || res.error) {
+      if (isExpiredError(res && res.error)) { handleSessionExpired(); return; }
+      t.status = prev;
+      toast('상태를 바꾸지 못했어요 · ' + ((res && res.error && res.error.message) || '권한 또는 네트워크 오류'), 'err');
+      renderAll();
+      return;
+    }
+    if (res.data) {
+      var nt = normalizeTicket(res.data);
+      var idx = State.tickets.findIndex(function (x) { return x.ticket_no === ticketNo; });
+      if (idx >= 0) State.tickets[idx] = nt;
+    }
+    toast('상태를 [' + STATUS_LABEL[next] + ']로 바꿨어요', next === 'resolved' ? 'ok' : 'info');
+    renderAll();
+  }
+
+  /* ── ② 댓글·신고 ── */
+  function commentRank(c) {
+    if (c.moderation_status === 'hidden_pending_review') return 0;
+    if (c.moderation_status === 'visible' && c.report_count > 0) return 1;
+    if (c.moderation_status === 'visible') return 2;
+    return 3;
+  }
+  function renderComments() {
+    var all = State.comments;
+    var items = [
+      { value: 'all', label: '전체', count: all.length },
+      { value: 'pending', label: '검토 대기', count: all.filter(function (c) { return c.moderation_status === 'hidden_pending_review'; }).length },
+      { value: 'visible', label: '공개', count: all.filter(function (c) { return c.moderation_status === 'visible'; }).length },
+      { value: 'removed', label: '숨김 확정', count: all.filter(function (c) { return c.moderation_status === 'removed'; }).length }
+    ];
+    buildChipRow($('commentChips'), items, State.filterComment, function (v) { State.filterComment = v; renderComments(); });
+    var list = $('commentList'); list.textContent = '';
+    if (State.loading && State.mode === 'live' && !all.length) { list.appendChild(el('div', { class: 'empty', text: '댓글을 불러오는 중이에요…' })); return; }
+    var filtered = all.filter(function (c) {
+      if (State.filterComment === 'all') return true;
+      if (State.filterComment === 'pending') return c.moderation_status === 'hidden_pending_review';
+      if (State.filterComment === 'visible') return c.moderation_status === 'visible';
+      if (State.filterComment === 'removed') return c.moderation_status === 'removed';
+      return true;
+    });
+    filtered = filtered.slice().sort(function (a, b) {
+      return commentRank(a) - commentRank(b) || (new Date(b.created_at) - new Date(a.created_at));
+    });
+    if (!filtered.length) { list.appendChild(el('div', { class: 'empty', text: '조건에 맞는 댓글이 없어요.' })); return; }
+    filtered.forEach(function (c) { list.appendChild(buildCommentCard(c)); });
+  }
+  function buildCommentCard(c) {
+    var reports = State.reports.filter(function (r) { return String(r.comment_id) === String(c.comment_id); });
+    var isPending = c.moderation_status === 'hidden_pending_review';
+    var isNew = !!State.newComments[c.comment_id];
+    var cls = isPending ? 'comment-card is-pending' : 'comment-card';
+    if (isNew) cls += ' is-new';
+    var modCls = isPending ? 'mod-pending' : c.moderation_status === 'visible' ? 'mod-visible' : 'mod-removed';
+    var top = el('div', { class: 'cc-top' }, [
+      el('span', { class: 'avatar a' + (hashCode(c.author_nick) % 5), text: firstChar(c.author_nick) }),
+      el('span', { class: 'cc-nick', text: c.author_nick || '이웃' }),
+      el('span', { class: 'mod-pill ' + modCls, text: MOD_LABEL[c.moderation_status] || c.moderation_status }),
+      c.report_count > 0 ? el('span', { class: 'report-pill', text: '신고 ' + c.report_count + '회' }) : null,
+      isNew ? el('span', { class: 'new-pill', text: '신규' }) : null,
+      el('span', { class: 'tc-spacer' }),
+      el('span', { class: 'ec-time', text: fmtRel(c.created_at), attrs: { title: fmtAbs(c.created_at) } })
+    ]);
+    var kids = [top, el('p', { class: 'cc-body', text: c.body })];
+    var meta = [];
+    meta.push(el('span', { class: 'meta-item', text: '댓글 #' + c.comment_id }));
+    if (c.signal_id) {
+      meta.push(el('button', {
+        class: 'sig-chip', type: 'button', dataset: { copy: c.signal_id }, attrs: { title: '신호 ID 복사' },
+        on: { click: function () { copyText(c.signal_id, '신호 ID가 복사됐어요 · ' + c.signal_id); } }
+      }, [el('span', { text: c.signal_id }), el('span', { html: IC.copy })]));
+      var sig = activeSignalById(c.signal_id);
+      if (sig) meta.push(el('button', { class: 'map-jump-btn', type: 'button', on: { click: function () { jumpToSignal(sig.id, null); } } }, [el('span', { html: IC.map }), el('span', { text: '지도에서 보기' })]));
+    }
+    kids.push(el('div', { class: 'cc-meta' }, meta));
+    if (reports.length) {
+      var rep = el('div', { class: 'cc-reports' }, [el('b', { text: '신고 사유 ' + reports.length + '건' })]);
+      reports.slice(0, 4).forEach(function (r) {
+        rep.appendChild(el('div', { class: 'report-reason' }, [
+          el('i'), el('span', { text: (r.reason || '사유 미입력') + ' · ' + fmtRel(r.created_at) })
+        ]));
+      });
+      if (reports.length > 4) rep.appendChild(el('span', { text: '외 ' + (reports.length - 4) + '건' }));
+      kids.push(rep);
+    }
+    var acts = el('div', { class: 'cc-actions' });
+    if (isPending) {
+      acts.appendChild(el('button', { class: 'act-btn act-restore', type: 'button', text: '공개 복구', on: { click: function () { moderateComment(c.comment_id, 'restore'); } } }));
+      acts.appendChild(el('button', { class: 'act-btn act-keep', type: 'button', text: '숨김 유지', on: { click: function () { moderateComment(c.comment_id, 'remove'); } } }));
+    } else if (c.moderation_status === 'visible') {
+      acts.appendChild(el('button', { class: 'act-btn act-hide', type: 'button', text: c.report_count > 0 ? '숨김 검토로' : '숨김 처리', on: { click: function () { moderateComment(c.comment_id, 'hide'); } } }));
+    } else if (c.moderation_status === 'removed') {
+      acts.appendChild(el('button', { class: 'act-btn act-restore', type: 'button', text: '공개 복구', on: { click: function () { moderateComment(c.comment_id, 'restore'); } } }));
+    }
+    if (acts.children.length) kids.push(acts);
+    return el('article', { class: cls, dataset: { cid: String(c.comment_id) } }, kids);
+  }
+  async function moderateComment(commentId, action) {
+    var c = State.comments.find(function (x) { return String(x.comment_id) === String(commentId); });
+    if (!c) return;
+    var before = { moderation_status: c.moderation_status, report_count: c.report_count };
+    var prevReports = State.reports;
+    var patch = action === 'restore' ? { moderation_status: 'visible', report_count: 0 }
+      : action === 'remove' ? { moderation_status: 'removed' }
+        : { moderation_status: 'hidden_pending_review' };
+    var okLabel = action === 'restore' ? '공개로 복구했어요' : action === 'remove' ? '숨김 유지(removed)로 보관했어요' : '검토 대기로 숨겼어요';
+    var errLabel = action === 'restore' ? '공개로 복구하지 못했어요' : action === 'remove' ? '숨김 유지로 바꾸지 못했어요' : '숨김 처리하지 못했어요';
+    if (State.mode === 'demo') {
+      c.moderation_status = patch.moderation_status;
+      if (action === 'restore') {
+        c.report_count = 0;
+        State.reports = State.reports.filter(function (r) { return String(r.comment_id) !== String(commentId); });
+      }
+      toast(okLabel + ' · 데모(서버 미전송)', 'ok');
+      renderAll();
+      return;
+    }
+    c.moderation_status = patch.moderation_status;
+    if (action === 'restore') {
+      c.report_count = 0;
+      State.reports = State.reports.filter(function (r) { return String(r.comment_id) !== String(commentId); });
+    }
+    renderAll();
+    try {
+      if (!State.sb) throw new Error('서버 미연결');
+      var res = await State.sb.from('signal_comments').update(patch).eq('comment_id', commentId).select('*').maybeSingle();
+      if (!res || res.error) throw (res && res.error) || new Error('업데이트 실패');
+      if (res.data) {
+        var idx = State.comments.findIndex(function (x) { return String(x.comment_id) === String(commentId); });
+        if (idx >= 0) State.comments[idx] = normalizeComment(res.data);
+      }
+      if (action === 'restore') {
+        var del = await State.sb.from('signal_reports').delete().eq('comment_id', commentId);
+        if (del && del.error) {
+          State.reports = prevReports;
+          toast('댓글은 복구했지만 신고 기록 정리에 실패했어요 · ' + (del.error.message || '권한 오류'), 'warn');
+        }
+      }
+      toast(okLabel, 'ok');
+    } catch (e) {
+      if (isExpiredError(e)) { handleSessionExpired(); return; }
+      c.moderation_status = before.moderation_status;
+      c.report_count = before.report_count;
+      State.reports = prevReports;
+      toast(errLabel + ' · ' + ((e && e.message) || '권한 또는 네트워크 오류'), 'err');
+    }
+    renderAll();
+  }
+
+  /* ── ③ 최근 보정 ── */
+  function renderEdits() {
+    var list = $('editList'); list.textContent = '';
+    if (State.loading && State.mode === 'live' && !State.edits.length) { list.appendChild(el('div', { class: 'empty', text: '보정 기록을 불러오는 중이에요…' })); return; }
+    var items = State.edits.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
+    if (!items.length) { list.appendChild(el('div', { class: 'empty', text: '아직 보정 기록이 없어요.' })); return; }
+    items.forEach(function (e) {
+      var reasons = detectAnomaly(e);
+      var anomaly = reasons.length > 0;
+      var isNew = !!State.newEdits[e.edit_id];
+      var conf = confirmOf(e);
+      var cm = confidenceMeta(conf);
+      var cycle = Number(e.green_sec || 0) + Number(e.warn_sec || 0) + Number(e.red_sec || 0);
+      var kids = [];
+      kids.push(el('div', { class: 'ec-head' }, [
+        el('span', { class: 'avatar a' + (hashCode(e.editor_nick) % 5), text: firstChar(e.editor_nick) }),
+        el('b', { class: 'ec-nick', text: e.editor_nick || '이웃' }),
+        el('button', {
+          class: 'sig-chip', type: 'button', dataset: { copy: e.signal_id }, attrs: { title: '신호 ID 복사' },
+          on: { click: function () { copyText(e.signal_id, '신호 ID가 복사됐어요 · ' + e.signal_id); } }
+        }, [el('span', { text: e.signal_id }), el('span', { html: IC.copy })]),
+        isNew ? el('span', { class: 'new-pill', text: '신규' }) : null,
+        el('span', { class: 'ec-time', text: fmtRel(e.created_at), attrs: { title: fmtAbs(e.created_at) } })
+      ]));
+      kids.push(el('div', { class: 'ec-body' }, [
+        el('span', { class: 'val v-green' }, ['초록 ', el('b', { text: String(e.green_sec) }), '초']),
+        el('span', { class: 'val v-amber' }, ['점멸 ', el('b', { text: String(e.warn_sec) }), '초']),
+        el('span', { class: 'val v-red' }, ['빨강 ', el('b', { text: String(e.red_sec) }), '초']),
+        el('span', { class: 'val v-cycle' }, ['주기 ', el('b', { text: String(cycle) }), '초']),
+        el('span', { class: 'conf ' + cm.cls, text: '신뢰도 ' + cm.label + ' · ' + conf + '명 확인' })
+      ]));
+      if (anomaly) kids.push(el('div', { class: 'ec-warn' }, [el('span', { html: IC.warn }), el('span', { text: '이상값 의심 — ' + reasons.join(' · ') })]));
+      if (e.note) kids.push(el('p', { class: 'ec-note', text: '메모: ' + e.note }));
+      list.appendChild(el('article', { class: 'edit-card' + (anomaly ? ' is-anomaly' : '') + (isNew ? ' is-new' : '') }, kids));
+    });
+  }
+
+  /* ── ⑤ 통계·잠금 ── */
+  function renderStats() {
+    var idx = State.index;
+    var tot = $('covTotals'), list = $('covList'), note = $('covNote');
+    list.textContent = '';
+    if (!idx) {
+      tot.textContent = '';
+      note.textContent = '';
+      list.appendChild(el('div', { class: 'empty', text: State.indexError || '커버리지 데이터를 불러오는 중이에요…' }));
+    } else {
+      var t = idx.totals || {};
+      tot.textContent = '지역 ' + fmtNum(t.regions) + ' · 횡단보도 ' + fmtNum(t.crosswalks) + ' · 신호등 지점 ' + fmtNum(t.signalPoints) + ' · 합계 ' + fmtNum(t.items);
+      var rows = idx.coverageBySido || [];
+      var max = rows.reduce(function (m, r) { return Math.max(m, r.items || 0); }, 1);
+      rows.forEach(function (r, i) {
+        var pct = Math.max(1.6, Math.min(100, Math.round((r.items || 0) / max * 1000) / 10));
+        list.appendChild(el('div', {
+          class: 'cov-row' + (i === 0 ? ' top' : ''),
+          attrs: { title: r.sido + ' · 지역 ' + r.regions + ' · 횡단보도 ' + fmtNum(r.crosswalks) + ' · 신호등 지점 ' + fmtNum(r.signalPoints) }
+        }, [
+          el('span', { class: 'cov-name', text: r.short || r.sido }),
+          el('span', { class: 'cov-track' }, [el('span', { class: 'cov-fill', style: 'width:' + pct + '%' })]),
+          el('span', { class: 'cov-val' }, [fmtNum(r.items), el('small', { text: '횡단보도 ' + fmtNum(r.crosswalks) + ' · 신호등 ' + fmtNum(r.signalPoints) })])
+        ]));
+      });
+      var gap = idx.coverageGaps && idx.coverageGaps.note ? idx.coverageGaps.note : '';
+      note.textContent = gap + (idx.generatedAt ? ' · 기준 ' + String(idx.generatedAt).replace('T', ' ').slice(0, 16) : '');
+    }
+    var prefixes = State.prefixes || [];
+    var activeN = prefixes.filter(function (p) { return p.active !== false; }).length;
+    $('lockSub').textContent = '활성 ' + activeN + ' / 전체 ' + prefixes.length + '개 접두사';
+    var ll = $('lockList'); ll.textContent = '';
+    if (!prefixes.length) ll.appendChild(el('div', { class: 'empty', text: '등록된 API 잠금 접두사가 없어요.' }));
+    prefixes.forEach(function (p) {
+      ll.appendChild(el('div', { class: 'lock-item' }, [
+        el('div', { class: 'lock-top' }, [
+          el('span', { class: 'lock-prefix', text: String(p.prefix || '') }),
+          el('span', { class: p.active === false ? 'lock-off' : 'lock-on', text: p.active === false ? '비활성' : '활성' })
+        ]),
+        el('span', { class: 'lock-src', text: String(p.source || '') }),
+        el('span', { class: 'lock-reason', text: String(p.reason || '') })
+      ]));
+    });
+    var lw = $('lockIdsWrap'); lw.textContent = '';
+    if (State.lockedIds && State.lockedIds.length) {
+      lw.appendChild(el('div', { class: 'box-head sub' }, [el('h3', { text: '개별 잠금 ID' }), el('span', { class: 'box-sub', text: State.lockedIds.length + '개' })]));
+      var idsBox = el('div', { class: 'lock-list' });
+      State.lockedIds.forEach(function (row) {
+        idsBox.appendChild(el('div', { class: 'lock-item' }, [
+          el('div', { class: 'lock-top' }, [
+            el('span', { class: 'lock-prefix', text: String(row.id || '') }),
+            el('span', { class: row.active === false ? 'lock-off' : 'lock-on', text: row.active === false ? '비활성' : '활성' })
+          ]),
+          el('span', { class: 'lock-src', text: String(row.source || '') })
+        ]));
+      });
+      lw.appendChild(idsBox);
+    }
+    var dl = $('demoLockList'); dl.textContent = '';
+    var demoLocked = (idx && idx.demoLocked) || [];
+    if (!demoLocked.length) dl.appendChild(el('div', { class: 'empty', text: '지도 잠금 데모 신호가 없어요.' }));
+    demoLocked.forEach(function (d) {
+      dl.appendChild(el('div', { class: 'lock-item' }, [
+        el('div', { class: 'lock-top' }, [el('span', { class: 'lock-prefix', text: String(d.id || '') }), el('span', { class: 'lock-on', text: 'API 잠금' })]),
+        el('span', { class: 'lock-src', text: (d.title || '') + (d.road ? ' · ' + d.road : '') }),
+        el('span', { class: 'lock-reason', text: String(d.source || '') })
+      ]));
+    });
+  }
+
+  /* ══════════════════════════ 지도·신호 작업 공간 ══════════════════════════ */
+  function seedSignals() {
+    var now = new Date().toISOString();
+    return [
+      { id: 'c-6435', name: '에코시티 중앙공원 앞', type: 'crosswalk', lat: 35.8756, lng: 127.1306, green: 28, warn: 6, red: 62, locked: false, source: 'demo', updatedAt: now },
+      { id: 's-132', name: '에코시티 4차 상가 교차로', type: 'signal', lat: 35.8739, lng: 127.1332, green: 31, warn: 8, red: 70, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-35111-0d4e77', name: '세병공원 남쪽 횡단보도', type: 'crosswalk', lat: 35.8801, lng: 127.1268, green: 26, warn: 6, red: 58, locked: false, source: 'demo', updatedAt: now },
+      { id: 'sg-35111-5b1c22', name: '송천동 주민센터 사거리', type: 'signal', lat: 35.8721, lng: 127.1259, green: 33, warn: 8, red: 74, locked: false, source: 'demo', updatedAt: now },
+      { id: 'o-c_8093722267', name: '에코시티 6차 상가 앞', type: 'osm', lat: 35.8778, lng: 127.1359, green: 24, warn: 6, red: 55, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-35111-9a2f10', name: '덕진구청 앞 횡단보도', type: 'crosswalk', lat: 35.8712, lng: 127.1373, green: 30, warn: 7, red: 66, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-35111-8f2a9c', name: '에코시티 어린이집 건너편', type: 'crosswalk', lat: 35.8790, lng: 127.1235, green: 22, warn: 5, red: 52, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-30200-91bd4e', name: '대전 유성구 봉명동 교차로', type: 'crosswalk', lat: 36.3554, lng: 127.3445, green: 25, warn: 5, red: 58, locked: false, source: 'demo', updatedAt: now },
+      { id: 'api-ulsan-demo-1', name: '울산 삼산로 실시간 신호(데모)', type: 'signal', lat: 35.5384, lng: 129.3114, green: 28, warn: 6, red: 62, locked: true, source: 'api', updatedAt: now },
+      { id: 'sg-11590-3c0f2a', name: '사당역 4번 출구 신호등', type: 'signal', lat: 37.4765, lng: 126.9816, green: 24, warn: 6, red: 58, locked: false, source: 'demo', updatedAt: now },
+      { id: 'sg-28237-77aa10', name: '인천 남동구 구월동 교차로', type: 'signal', lat: 37.4487, lng: 126.7314, green: 29, warn: 7, red: 64, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-28185-2f7b1c', name: '인천 미추홀구 주안역 앞', type: 'crosswalk', lat: 37.4563, lng: 126.7052, green: 27, warn: 6, red: 60, locked: false, source: 'demo', updatedAt: now },
+      { id: 'cw-11590-0a9b7c', name: '동작구 사당로 횡단보도', type: 'crosswalk', lat: 37.4788, lng: 126.9734, green: 23, warn: 5, red: 54, locked: false, source: 'demo', updatedAt: now }
+    ];
+  }
+  function normalizeSignals(arr) {
+    var out = [];
+    (arr || []).forEach(function (s) {
+      if (!s || !s.id) return;
+      var lat = Number(s.lat), lng = Number(s.lng);
+      if (!isFinite(lat) || !isFinite(lng)) return;
+      var type = (s.type === 'signal' || s.type === 'osm') ? s.type : 'crosswalk';
+      out.push({
+        id: String(s.id), name: String(s.name || s.id), type: type,
+        lat: round5(lat), lng: round5(lng),
+        green: Math.max(1, Number(s.green) || 28), warn: Math.max(0, Number(s.warn) || 6), red: Math.max(1, Number(s.red) || 62),
+        locked: !!s.locked, source: String(s.source || 'manual'), updatedAt: s.updatedAt || new Date().toISOString(),
+        deletedAt: s.deletedAt ? String(s.deletedAt) : null,
+        deletedBy: s.deletedBy ? String(s.deletedBy) : ''
+      });
+    });
+    return out;
+  }
+  /* ── 소프트 삭제 · 복구 도우미 ── */
+  function isDeleted(s) { return !!(s && s.deletedAt); }
+  function activeSignals() { return State.signals.filter(function (s) { return !isDeleted(s); }); }
+  function deletedSignals() { return State.signals.filter(isDeleted); }
+  function activeSignalById(id) {
+    if (!id) return null;
+    for (var i = 0; i < State.signals.length; i++) if (State.signals[i].id === id && !isDeleted(State.signals[i])) return State.signals[i];
+    return null;
+  }
+  function currentActor() {
+    if (State.mode === 'demo') return '데모 관리자(미리보기)';
+    if (State.user) return (State.user.email || '관리자') + (State.role ? ' · ' + State.role : '');
+    return '관리자';
+  }
+  function signalSnapshotText(s) {
+    if (!s) return '없음(신규 추가)';
+    return (s.name || s.id) + ' (' + s.id + ') · ' + (TYPE_LABEL[s.type] || s.type) +
+      ' · 초록 ' + s.green + ' / 점멸 ' + s.warn + ' / 빨강 ' + s.red + '초 · 위도 ' + s.lat + ', 경도 ' + s.lng +
+      (s.locked ? ' · API 잠금' : ' · 잠금 없음') + (s.deletedAt ? ' · 삭제됨(' + fmtAbs(s.deletedAt) + ')' : '');
+  }
+  function wsKey() { return 'kr_admin_ws_v1_' + (State.mode === 'demo' ? 'demo' : 'live'); }
+  function loadWorkspace() {
+    var data = null;
+    try { var raw = localStorage.getItem(wsKey()); if (raw) data = JSON.parse(raw); } catch (e) { data = null; }
+    if (data && Array.isArray(data.signals) && data.signals.length) {
+      State.signals = normalizeSignals(data.signals);
+      State.history = Array.isArray(data.history) ? data.history.slice(0, 50) : [];
+    } else {
+      State.signals = normalizeSignals(seedSignals());
+      State.history = [];
+    }
+    State.undoStack = [];
+    var actives = activeSignals();
+    State.selectedSignalId = actives.length ? actives[0].id : null;
+    State.formMode = 'edit';
+    State.pickPreview = null;
+    State.historyOpen = false;
+    if ($('historyLog')) $('historyLog').hidden = true;
+    if ($('historyBtn')) $('historyBtn').setAttribute('aria-expanded', 'false');
+    if (actives.length) fillSignalForm(actives[0]); else resetFormEmpty();
+  }
+  function saveWorkspace() {
+    try { localStorage.setItem(wsKey(), JSON.stringify({ signals: State.signals, history: State.history.slice(0, 50) })); } catch (e) {}
+  }
+  function signalById(id) {
+    if (!id) return null;
+    for (var i = 0; i < State.signals.length; i++) if (State.signals[i].id === id) return State.signals[i];
+    return null;
+  }
+  function applySignal(sig) {
+    var idx = State.signals.findIndex(function (s) { return s.id === sig.id; });
+    if (idx >= 0) State.signals[idx] = clone(sig);
+  }
+  function showFormMsg(text) {
+    var m = $('sfMsg');
+    if (!text) { m.hidden = true; m.textContent = ''; return; }
+    m.hidden = false; m.textContent = text;
+  }
+  function resetFormEmpty() {
+    $('sigFormTitle').textContent = '신호 선택';
+    $('sigFormId').textContent = '—';
+    ['sfName', 'sfGreen', 'sfWarn', 'sfRed', 'sfLat', 'sfLng'].forEach(function (id) { $(id).value = ''; });
+    $('sfLocked').checked = false;
+    $('sigSaveBtn').hidden = true;
+    $('sigDeleteBtn').hidden = true;
+    $('sigCancelBtn').hidden = State.formMode !== 'add';
+    showFormMsg('선택된 신호가 없어요. [＋ 신호등 추가]로 새 신호를 만들어 보세요.');
+  }
+  function fillSignalForm(s) {
+    if (!s || isDeleted(s)) { resetFormEmpty(); return; }
+    State.formMode = 'edit';
+    $('sigFormTitle').textContent = '신호 수정';
+    $('sigFormId').textContent = s.id;
+    $('sfName').value = s.name || '';
+    $('sfType').value = s.type || 'crosswalk';
+    $('sfLocked').checked = !!s.locked;
+    $('sfGreen').value = s.green; $('sfWarn').value = s.warn; $('sfRed').value = s.red;
+    $('sfLat').value = s.lat; $('sfLng').value = s.lng;
+    $('sigSaveBtn').hidden = false;
+    $('sigSaveBtn').textContent = '수정 저장';
+    $('sigDeleteBtn').hidden = false;
+    $('sigCancelBtn').hidden = true;
+    showFormMsg('');
+    $('mapPickHint').hidden = true;
+    MapView.picking = false;
+    if (MapView.container) MapView.container.classList.remove('picking');
+  }
+  function openAddForm() {
+    if (State.mode === 'gate') return;
+    State.formMode = 'add';
+    State.pickPreview = null;
+    var c = MapView.center;
+    $('sigFormTitle').textContent = '신호등 추가';
+    $('sigFormId').textContent = '새 신호 · 자동 ID';
+    $('sfName').value = '';
+    $('sfType').value = 'crosswalk';
+    $('sfLocked').checked = false;
+    $('sfGreen').value = 28; $('sfWarn').value = 6; $('sfRed').value = 62;
+    $('sfLat').value = round5(c.lat); $('sfLng').value = round5(c.lng);
+    $('sigSaveBtn').hidden = false;
+    $('sigSaveBtn').textContent = '신호 추가';
+    $('sigDeleteBtn').hidden = true;
+    $('sigCancelBtn').hidden = false;
+    showFormMsg('');
+    $('mapPickHint').hidden = false;
+    MapView.picking = true;
+    if (MapView.container) MapView.container.classList.add('picking');
+    MapView.render();
+    renderMapPanel();
+    try { $('sfName').focus({ preventScroll: true }); } catch (e) {}
+    toast('지도를 클릭해 위치를 고르거나 좌표를 직접 입력하세요', 'info');
+  }
+  function cancelAddForm() {
+    State.formMode = 'edit';
+    State.pickPreview = null;
+    $('mapPickHint').hidden = true;
+    MapView.picking = false;
+    if (MapView.container) MapView.container.classList.remove('picking');
+    var s = activeSignalById(State.selectedSignalId) || activeSignals()[0] || null;
+    if (s) { State.selectedSignalId = s.id; fillSignalForm(s); } else resetFormEmpty();
+    MapView.render();
+    renderMapPanel();
+  }
+  function readSignalForm() {
+    var name = $('sfName').value.trim();
+    var type = $('sfType').value;
+    var locked = !!$('sfLocked').checked;
+    var g = Number($('sfGreen').value), w = Number($('sfWarn').value), r = Number($('sfRed').value);
+    var lat = Number($('sfLat').value), lng = Number($('sfLng').value);
+    if (name.length < 1) return { error: '이름을 입력해 주세요.' };
+    if (name.length > 40) return { error: '이름은 40자 이하로 입력해 주세요.' };
+    if (!isFinite(g) || g < 5 || g > 180) return { error: '초록 시간은 5~180초 범위로 입력해 주세요.' };
+    if (!isFinite(w) || w < 3 || w > 60) return { error: '점멸 시간은 3~60초 범위로 입력해 주세요.' };
+    if (!isFinite(r) || r < 5 || r > 300) return { error: '빨강 시간은 5~300초 범위로 입력해 주세요.' };
+    if (!isFinite(lat) || lat < 33 || lat > 39.5) return { error: '위도는 대한민국 범위(33~39.5)로 입력해 주세요.' };
+    if (!isFinite(lng) || lng < 124 || lng > 132) return { error: '경도는 대한민국 범위(124~132)로 입력해 주세요.' };
+    if (['crosswalk', 'signal', 'osm'].indexOf(type) < 0) type = 'crosswalk';
+    return { name: name, type: type, locked: locked, green: Math.round(g), warn: Math.round(w), red: Math.round(r), lat: round5(lat), lng: round5(lng) };
+  }
+  function diffSignals(before, v) {
+    var d = [];
+    if (before.name !== v.name) d.push('이름 "' + before.name + '"→"' + v.name + '"');
+    if (before.type !== v.type) d.push('타입 ' + (TYPE_LABEL[before.type] || before.type) + '→' + (TYPE_LABEL[v.type] || v.type));
+    if (!!before.locked !== !!v.locked) d.push(v.locked ? 'API 잠금 설정' : 'API 잠금 해제');
+    if (before.green !== v.green) d.push('초록 ' + before.green + '→' + v.green + '초');
+    if (before.warn !== v.warn) d.push('점멸 ' + before.warn + '→' + v.warn + '초');
+    if (before.red !== v.red) d.push('빨강 ' + before.red + '→' + v.red + '초');
+    if (before.lat !== v.lat || before.lng !== v.lng) d.push('좌표 ' + before.lat + ',' + before.lng + '→' + v.lat + ',' + v.lng);
+    return d;
+  }
+  function onSigSaveClick() {
+    var v = readSignalForm();
+    if (v.error) { showFormMsg(v.error); return; }
+    if (State.formMode === 'add') {
+      var prefix = v.type === 'signal' ? 'sg' : v.type === 'osm' ? 'o' : 'cw';
+      var id;
+      var guard = 0;
+      do { id = prefix + '-admin-' + randCode(4).toLowerCase(); guard++; } while (signalById(id) && guard < 20);
+      var sig = { id: id, name: v.name, type: v.type, lat: v.lat, lng: v.lng, green: v.green, warn: v.warn, red: v.red, locked: v.locked, source: 'manual', updatedAt: new Date().toISOString(), deletedAt: null, deletedBy: '' };
+      State.signals.push(sig);
+      State.selectedSignalId = id;
+      State.formMode = 'edit';
+      State.pickPreview = null;
+      pushUndo({ kind: 'add', signalId: id, before: null, after: clone(sig), label: sig.name, changes: ['신호 추가 · ' + id] });
+      addHistory('add', '신호 추가', sig.name + ' (' + id + ') · 초록 ' + sig.green + '/점멸 ' + sig.warn + '/빨강 ' + sig.red + '초' + (sig.locked ? ' · API 잠금' : ''), { before: null, after: clone(sig) });
+      saveWorkspace();
+      fillSignalForm(sig);
+      focusMapOn(sig);
+      renderAll();
+      MapView.render();
+      toast('신호를 추가했어요 · ' + sig.name + ' (되돌리기 가능)', 'ok');
+      return;
+    }
+    var cur = activeSignalById(State.selectedSignalId);
+    if (!cur) { showFormMsg('수정할 신호를 먼저 선택해 주세요. (삭제된 신호는 복구 후 수정할 수 있어요)'); return; }
+    var before = clone(cur);
+    var diffs = diffSignals(before, v);
+    if (!diffs.length) { showFormMsg('바뀐 내용이 없어요. 값을 고친 뒤 다시 저장해 주세요.'); return; }
+    var after = { id: cur.id, name: v.name, type: v.type, lat: v.lat, lng: v.lng, green: v.green, warn: v.warn, red: v.red, locked: v.locked, source: cur.source, updatedAt: new Date().toISOString(), deletedAt: null, deletedBy: '' };
+    applySignal(after);
+    pushUndo({ kind: 'edit', signalId: cur.id, before: before, after: clone(after), label: after.name, changes: diffs });
+    addHistory('edit', '신호 수정', (after.name || after.id) + ' (' + cur.id + ') · ' + diffs.join(' · '), { before: before, after: clone(after) });
+    saveWorkspace();
+    fillSignalForm(after);
+    MapView.render();
+    renderAll();
+    toast('수정했어요 · ' + diffs.slice(0, 2).join(', ') + (diffs.length > 2 ? ' 외 ' + (diffs.length - 2) + '건' : '') + ' (되돌리기 가능)', 'ok');
+  }
+  function onSigDeleteClick() {
+    if (State.formMode !== 'edit') return;
+    var cur = activeSignalById(State.selectedSignalId);
+    if (!cur) return;
+    var idx = State.signals.indexOf(cur);
+    var before = clone(cur);
+    var now = new Date().toISOString();
+    /* 하드 삭제 대신 소프트 삭제: deletedAt 을 찍고 목록·지도에서 숨김 (복구 가능) */
+    cur.deletedAt = now;
+    cur.deletedBy = currentActor();
+    cur.updatedAt = now;
+    var after = clone(cur);
+    State.undoStack = State.undoStack.filter(function (x) { return !(x.kind === 'delete' && x.signalId === cur.id); });
+    pushUndo({ kind: 'delete', signalId: cur.id, before: before, after: after, label: cur.name, changes: ['소프트 삭제 · ' + cur.id], index: idx });
+    addHistory('delete', '신호 삭제(소프트)', (cur.name || cur.id) + ' (' + cur.id + ') · deletedAt ' + now, { before: before, after: after });
+    saveWorkspace();
+    var next = null;
+    for (var i = idx + 1; i < State.signals.length; i++) { if (!isDeleted(State.signals[i])) { next = State.signals[i]; break; } }
+    if (!next) for (var j = idx - 1; j >= 0; j--) { if (!isDeleted(State.signals[j])) { next = State.signals[j]; break; } }
+    State.formMode = 'edit';
+    State.pickPreview = null;
+    if (next) { State.selectedSignalId = next.id; fillSignalForm(next); focusMapOn(next); }
+    else { State.selectedSignalId = null; resetFormEmpty(); }
+    MapView.render();
+    renderAll();
+    toast('신호를 삭제했어요(소프트 삭제 · 숨김) · [복구] 또는 [되돌리기]로 되살릴 수 있어요', 'warn');
+  }
+  /* 삭제된 신호 복구 — 복구 버튼에서 호출. 감사 로그에 누가·언제·이전 값을 기록 */
+  function restoreSignal(id, origin) {
+    if (State.mode === 'gate') return false;
+    var s = signalById(id);
+    if (!s) return false;
+    if (!isDeleted(s)) { toast('이미 복구된 신호예요', 'info'); return false; }
+    var before = clone(s);
+    var now = new Date().toISOString();
+    s.deletedAt = null;
+    s.deletedBy = '';
+    s.updatedAt = now;
+    /* 같은 신호의 대기 중 삭제 되돌리기 항목은 정리(이미 복구됨) */
+    State.undoStack = State.undoStack.filter(function (x) { return !(x.kind === 'delete' && x.signalId === id); });
+    State.selectedSignalId = id;
+    State.formMode = 'edit';
+    State.pickPreview = null;
+    $('mapPickHint').hidden = true;
+    MapView.picking = false;
+    if (MapView.container) MapView.container.classList.remove('picking');
+    addHistory('restore', '신호 복구', (s.name || s.id) + ' (' + s.id + ') · 삭제됨(' + fmtAbs(before.deletedAt) + ') → 복구' + (origin ? ' · ' + origin : ''), { before: before, after: clone(s) });
+    saveWorkspace();
+    fillSignalForm(s);
+    focusMapOn(s);
+    MapView.render();
+    renderAll();
+    toast('신호를 복구했어요 · ' + (s.name || s.id), 'ok');
+    return true;
+  }
+  function pushUndo(entry) {
+    entry.uid = 'u' + Date.now() + '_' + Math.floor(Math.random() * 1e4);
+    entry.at = new Date().toISOString();
+    State.undoStack.push(entry);
+    if (State.undoStack.length > 30) State.undoStack.shift();
+    updateUndoUI();
+  }
+  function updateUndoUI() {
+    var c = $('undoCount'); if (c) c.textContent = String(State.undoStack.length);
+    var b = $('undoBtn'); if (b) b.disabled = State.undoStack.length === 0;
+    var h = $('historyCount'); if (h) h.textContent = String(State.history.length);
+  }
+  function addHistory(kind, title, detail, meta) {
+    meta = meta || {};
+    State.history.unshift({
+      kind: kind, title: title, detail: detail, at: new Date().toISOString(),
+      by: meta.by || currentActor(),
+      before: meta.before === undefined ? null : (meta.before ? clone(meta.before) : null),
+      after: meta.after ? clone(meta.after) : null,
+      via: meta.via || ''
+    });
+    if (State.history.length > 50) State.history.length = 50;
+    updateUndoUI();
+    renderHistory();
+  }
+  /* opts: { origin: '지도 도구 모음' | 'AI 제안 → 관리자 확인 실행', viaAI: true, confirmed: true }
+     viaAI 로 호출되면 confirmed === true 가 아니면 절대 상태를 바꾸지 않습니다. */
+  function undoLast(opts) {
+    opts = (opts && typeof opts === 'object' && ('viaAI' in opts || 'origin' in opts || 'confirmed' in opts)) ? opts : {};
+    if (State.mode === 'gate') return false;
+    if (opts.viaAI && opts.confirmed !== true) { toast('AI는 관리자 확인 없이 되돌릴 수 없어요', 'warn'); return false; }
+    if (!State.undoStack.length) { toast('되돌릴 변경이 없어요', 'info'); return false; }
+    var e = State.undoStack.pop();
+    State.formMode = 'edit';
+    State.pickPreview = null;
+    $('mapPickHint').hidden = true;
+    MapView.picking = false;
+    if (MapView.container) MapView.container.classList.remove('picking');
+    var msg = '', beforeSnap = null, afterSnap = null;
+    var origin = opts.origin ? (' · ' + opts.origin) : '';
+    if (e.kind === 'add') {
+      var curAdd = signalById(e.signalId);
+      beforeSnap = curAdd ? clone(curAdd) : (e.after ? clone(e.after) : null);
+      State.signals = State.signals.filter(function (s) { return s.id !== e.signalId; });
+      addHistory('undo', '되돌리기', '추가 취소 · ' + e.label + ' (' + e.signalId + ')' + origin, { before: beforeSnap, after: null, via: opts.viaAI ? 'AI 제안 → 관리자 확인' : '' });
+      msg = '추가한 "' + e.label + '" 신호를 취소했어요';
+      if (State.selectedSignalId === e.signalId) {
+        var act = activeSignals();
+        var n = act[0] || null;
+        State.selectedSignalId = n ? n.id : null;
+        if (n) { fillSignalForm(n); focusMapOn(n); } else resetFormEmpty();
+      }
+    } else if (e.kind === 'edit') {
+      var curEdit = signalById(e.signalId);
+      beforeSnap = curEdit ? clone(curEdit) : (e.after ? clone(e.after) : null);
+      applySignal(clone(e.before));
+      afterSnap = clone(e.before);
+      addHistory('undo', '되돌리기', '수정 취소 · ' + e.label + ' (' + e.signalId + ') · ' + (e.changes || []).join(' · ') + origin, { before: beforeSnap, after: afterSnap, via: opts.viaAI ? 'AI 제안 → 관리자 확인' : '' });
+      State.selectedSignalId = e.signalId; fillSignalForm(e.before);
+      focusMapOn(e.before);
+      msg = '"' + e.label + '" 수정 이전 값으로 복구했어요';
+    } else if (e.kind === 'delete') {
+      var curDel = signalById(e.signalId);
+      if (!curDel) {
+        var at = (typeof e.index === 'number') ? Math.min(e.index, State.signals.length) : State.signals.length;
+        curDel = clone(e.before); curDel.deletedAt = null; curDel.deletedBy = '';
+        State.signals.splice(at, 0, curDel);
+      }
+      beforeSnap = clone(curDel);
+      if (!isDeleted(curDel)) {
+        /* 이미 복구 버튼으로 되살린 신호 — 중복 적용하지 않고 안내만 */
+        updateUndoUI();
+        toast('이미 복구된 신호예요 · 추가 변경은 없어요', 'info');
+        return false;
+      }
+      curDel.deletedAt = null; curDel.deletedBy = ''; curDel.updatedAt = new Date().toISOString();
+      afterSnap = clone(curDel);
+      State.selectedSignalId = e.signalId; fillSignalForm(curDel);
+      focusMapOn(curDel);
+      addHistory('undo', '되돌리기', '삭제 취소 · ' + e.label + ' (' + e.signalId + ') 복구' + origin, { before: beforeSnap, after: afterSnap, via: opts.viaAI ? 'AI 제안 → 관리자 확인' : '' });
+      msg = '삭제한 "' + e.label + '" 신호를 복구했어요';
+    }
+    saveWorkspace();
+    MapView.render();
+    renderAll();
+    toast('되돌렸어요 · ' + msg + ' (남은 되돌리기 ' + State.undoStack.length + '단계)', 'ok');
+    return true;
+  }
+  function toggleHistory() {
+    State.historyOpen = !State.historyOpen;
+    $('historyLog').hidden = !State.historyOpen;
+    $('historyBtn').setAttribute('aria-expanded', State.historyOpen ? 'true' : 'false');
+    renderHistory();
+    if (State.historyOpen) { try { $('historyLog').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {} }
+  }
+  function renderHistory() {
+    var box = $('historyList'); if (!box) return;
+    box.textContent = '';
+    if (!State.history.length) {
+      box.appendChild(el('p', { class: 'box-note', text: '아직 변경 이력이 없어요. 신호를 추가·수정·삭제·복구하면 누가·언제·이전 값과 함께 여기에 기록돼요.' }));
+      return;
+    }
+    State.history.slice(0, 50).forEach(function (h) {
+      var kids = [
+        el('div', { class: 'hist-top' }, [
+          el('span', { class: 'hist-kind hist-' + h.kind, text: HIST_LABEL[h.kind] || h.kind }),
+          el('span', { class: 'hist-text', text: (h.title ? h.title + ' · ' : '') + h.detail })
+        ]),
+        el('div', { class: 'hist-meta' }, [
+          el('span', { class: 'hist-by', text: '누가 · ' + (h.by || '관리자') + (h.via ? ' (' + h.via + ')' : '') }),
+          el('span', { class: 'hist-time', text: '언제 · ' + fmtAbs(h.at) + ' (' + fmtRel(h.at) + ')', attrs: { title: fmtAbs(h.at) } })
+        ])
+      ];
+      if (h.before !== undefined) {
+        kids.push(el('div', { class: 'hist-prev', text: '이전 값 · ' + signalSnapshotText(h.before) }));
+      }
+      box.appendChild(el('div', { class: 'hist-item' }, kids));
+    });
+  }
+
+  function selectSignal(id, opts) {
+    opts = opts || {};
+    var s = activeSignalById(id);
+    if (!s) {
+      if (signalById(id)) toast('삭제된 신호예요 · 「삭제된 신호 · 복구 대기」에서 복구할 수 있어요', 'info');
+      return;
+    }
+    State.selectedSignalId = id;
+    if (State.formMode === 'add' && !opts.keepAdd) {
+      State.formMode = 'edit'; State.pickPreview = null;
+      $('mapPickHint').hidden = true; MapView.picking = false;
+      if (MapView.container) MapView.container.classList.remove('picking');
+    }
+    fillSignalForm(s);
+    if (opts.pan !== false) focusMapOn(s);
+    MapView.render();
+    renderMapPanel();
+    if (opts.scrollForm) { try { $('sigFormCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {} }
+  }
+  function focusMapOn(s) {
+    if (!s) return;
+    MapView.ensureVisible(s.lat, s.lng);
+    MapView.setCenter(s.lat, s.lng);
+  }
+  function jumpToSignal(id, ticketNo) {
+    var s = activeSignalById(id);
+    if (!s) {
+      if (signalById(id)) { toast('삭제된 신호예요 · 「삭제된 신호 · 복구 대기」에서 복구하면 지도에서 볼 수 있어요', 'warn'); return; }
+      toast('이 신호는 아직 지도 작업 공간에 좌표가 없어요. 지도·신호 탭에서 추가할 수 있어요.', 'warn'); return;
+    }
+    if (ticketNo) State.selectedTicketNo = ticketNo;
+    State.tab = 'map'; State.unseen.tickets = 0;
+    ensureMapInit();
+    State.formMode = 'edit'; State.pickPreview = null;
+    State.selectedSignalId = id; fillSignalForm(s);
+    renderAll();
+    focusMapOn(s);
+    MapView.render();
+    renderMapPanel();
+    toast('지도에서 "' + (s.name || id) + '" 위치로 이동했어요', 'info');
+  }
+
+  function renderMapPanel() {
+    var mp = $('panel-map'); if (!mp || !mp.querySelector) return;
+    updateUndoUI();
+    renderHistory();
+    var actives = activeSignals();
+    var deleted = deletedSignals();
+    // 신호 목록 (활성만 — 소프트 삭제된 신호는 deletedAt 을 찍고 숨김)
+    var sigList = $('sigList'); sigList.textContent = '';
+    $('sigCount').textContent = actives.length + '개' + (deleted.length ? ' · 삭제됨 ' + deleted.length + '개' : '');
+    if (!actives.length) sigList.appendChild(el('div', { class: 'empty', text: '활성 신호가 없어요. [＋ 신호등 추가]로 새 신호를 만들거나 아래 「삭제된 신호」에서 복구해 보세요.' }));
+    actives.forEach(function (s) {
+      var sel = State.selectedSignalId === s.id;
+      var main = el('button', {
+        class: 'sig-main', type: 'button', attrs: { 'aria-label': (s.name || s.id) + ' 위치 보기' },
+        on: { click: function () { selectSignal(s.id, { pan: true }); } }
+      }, [
+        el('span', { class: 'sig-dot d-' + typeShort(s.type) }),
+        el('span', { class: 'sig-info' }, [
+          el('span', { class: 'sig-name', text: s.name || s.id }),
+          el('span', { class: 'sig-meta', text: s.id })
+        ]),
+        el('span', { class: 'sig-vals', text: s.green + '/' + s.warn + '/' + s.red + '초' }),
+        s.locked ? el('span', { class: 'sig-lock', text: '잠금' }) : null
+      ]);
+      var editBtn = el('button', {
+        class: 'sig-edit-btn', type: 'button', text: '수정', attrs: { 'aria-label': (s.name || s.id) + ' 수정' },
+        on: { click: function (ev) { ev.stopPropagation(); selectSignal(s.id, { pan: true, scrollForm: true }); } }
+      });
+      sigList.appendChild(el('div', { class: 'sig-item' + (sel ? ' sel' : ''), dataset: { sig: s.id } }, [main, editBtn]));
+    });
+
+    // 삭제된 신호 · 복구 대기 (deletedAt 표시 + 복구 버튼)
+    var delList = $('deletedSigList');
+    if (delList) {
+      delList.textContent = '';
+      var dc = $('deletedCount'); if (dc) dc.textContent = deleted.length + '개';
+      if (!deleted.length) delList.appendChild(el('div', { class: 'box-note', text: '삭제된 신호가 없어요. 삭제해도 deletedAt만 찍고 숨기므로 언제든 여기서 복구할 수 있어요.' }));
+      deleted.forEach(function (s) {
+        delList.appendChild(el('div', { class: 'sig-item deleted', dataset: { sig: s.id } }, [
+          el('span', { class: 'sig-dot d-' + typeShort(s.type), attrs: { 'aria-hidden': 'true' } }),
+          el('div', { class: 'sig-info' }, [
+            el('span', { class: 'sig-name', text: s.name || s.id }),
+            el('span', { class: 'sig-meta', text: s.id }),
+            el('span', { class: 'sig-deleted-at', text: 'deletedAt · ' + fmtAbs(s.deletedAt) + (s.deletedBy ? ' · ' + s.deletedBy : '') })
+          ]),
+          el('button', { class: 'sig-restore-btn', type: 'button', text: '복구', attrs: { 'aria-label': (s.name || s.id) + ' 복구' }, on: { click: function () { restoreSignal(s.id, '복구 버튼'); } } })
+        ]));
+      });
+    }
+
+    // 문의·제보 위치 목록 (활성 신호만)
+    var tlk = $('mapTicketList'); tlk.textContent = '';
+    var linked = State.tickets.filter(function (t) { return t.signal_id && activeSignalById(t.signal_id); });
+    linked = linked.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
+    $('mapTicketCount').textContent = linked.length + '건';
+    if (!linked.length) tlk.appendChild(el('div', { class: 'empty', text: '좌표가 연결된 문의·제보가 없어요.' }));
+    linked.forEach(function (t) {
+      var s = activeSignalById(t.signal_id);
+      var sel = State.selectedTicketNo === t.ticket_no || State.selectedSignalId === t.signal_id;
+      tlk.appendChild(el('button', {
+        class: 'map-ticket' + (sel ? ' sel' : ''), type: 'button',
+        attrs: { 'aria-label': t.ticket_no + ' 위치로 이동 · ' + (s ? s.name : t.signal_id) },
+        on: { click: function () { jumpToSignal(t.signal_id, t.ticket_no); } }
+      }, [
+        el('span', { class: 'type-pill ' + (TYPE_CLASS[t.ticket_type] || 'type-loc'), text: t.ticket_type }),
+        el('span', { class: 'mt-desc', text: t.description }),
+        el('span', { class: 'mt-sig', text: t.signal_id }),
+        el('span', { class: 'mt-go', text: '이동' })
+      ]));
+    });
+    updateMapModePill();
+  }
+
+  function updateMapModePill() {
+    var pill = $('mapModePill'); if (!pill) return;
+    if (MapView.mode === 'kakao') { pill.textContent = '카카오맵 연결됨'; pill.classList.add('kakao'); }
+    else { pill.textContent = '오프라인 지도 · 카카오 키 대기'; pill.classList.remove('kakao'); }
+  }
+
+  /* ── 지도 뷰 (카카오맵 or 오프라인 폴백) ── */
+  function ensureMapInit() {
+    if (MapView.inited) return;
+    var container = $('adminMap'); if (!container) return;
+    MapView.container = container;
+    var key = metaContent('kakao-js-key');
+    var validKey = !!(key && key.indexOf('__') < 0 && key.length >= 20);
+    if (validKey) {
+      if (window.kakao && window.kakao.maps && window.kakao.maps.Map) { MapView.inited = true; initKakaoMap(); return; }
+      MapView.inited = true;
+      initOfflineMap();
+      loadKakaoSdk(key, function (ok) {
+        if (!ok || State.mode === 'gate') return;
+        try { destroyOfflineMap(); initKakaoMap(); MapView.render(); renderMapPanel(); } catch (e) {}
+      });
+      return;
+    }
+    MapView.inited = true;
+    initOfflineMap();
+  }
+  function loadKakaoSdk(key, cb) {
+    var done = false;
+    function finish(ok) { if (done) return; done = true; cb(ok); }
+    try {
+      var s = document.createElement('script');
+      s.src = 'https://dapi.kakao.com/v2/maps/sdk.js?appkey=' + encodeURIComponent(key) + '&autoload=false';
+      s.async = true;
+      s.onload = function () {
+        try {
+          if (window.kakao && window.kakao.maps && window.kakao.maps.load) window.kakao.maps.load(function () { finish(true); });
+          else finish(false);
+        } catch (e) { finish(false); }
+      };
+      s.onerror = function () { finish(false); };
+      document.head.appendChild(s);
+      setTimeout(function () { finish(false); }, 6000);
+    } catch (e) { finish(false); }
+  }
+  function initOfflineMap() {
+    MapView.mode = 'offline';
+    var c = MapView.container; if (!c) return;
+    c.textContent = '';
+    c.classList.remove('picking');
+    c.classList.toggle('picking', MapView.picking);
+    c.appendChild(el('div', { class: 'omap-bg', attrs: { 'aria-hidden': 'true' } }));
+    MapView.domLayer = el('div', { class: 'omap-layer' });
+    c.appendChild(MapView.domLayer);
+    bindOfflineMapEvents(c);
+    updateMapModePill();
+    MapView.render();
+  }
+  function destroyOfflineMap() {
+    var c = MapView.container; if (!c) return;
+    unbindOfflineMapEvents();
+    c.textContent = '';
+    MapView.domLayer = null;
+  }
+  function initKakaoMap() {
+    var km = window.kakao && window.kakao.maps;
+    var c = MapView.container;
+    if (!km || !c) { initOfflineMap(); return; }
+    try {
+      c.textContent = '';
+      c.classList.remove('picking');
+      c.classList.toggle('picking', MapView.picking);
+      MapView.kakao = km;
+      MapView.mode = 'kakao';
+      var center = new km.LatLng(MapView.center.lat, MapView.center.lng);
+      MapView.kMap = new km.Map(c, { center: center, level: 7 });
+      try {
+        km.event.addListener(MapView.kMap, 'click', function (mouseEvent) {
+          var ll = mouseEvent && mouseEvent.latLng;
+          if (ll && ll.getLat) handleMapClick(ll.getLat(), ll.getLng());
+        });
+      } catch (e) {}
+      updateMapModePill();
+      MapView.render();
+    } catch (e) {
+      MapView.mode = 'offline';
+      MapView.kakao = null; MapView.kMap = null;
+      initOfflineMap();
+    }
+  }
+  function handleMapClick(lat, lng) {
+    if (State.mode === 'gate') return;
+    if (State.tab !== 'map') return;
+    if (State.formMode !== 'add') return;
+    if (!isFinite(lat) || !isFinite(lng)) return;
+    lat = round5(lat); lng = round5(lng);
+    State.pickPreview = { lat: lat, lng: lng };
+    $('sfLat').value = lat; $('sfLng').value = lng;
+    MapView.render();
+    toast('지도에서 위치를 잡았어요 · 위도 ' + lat + ', 경도 ' + lng, 'info');
+  }
+  function buildMarkerNode(s, isSel, extraStyle) {
+    var kids = [el('span', { class: 'omap-pin' }, [el('i')])];
+    if (s.locked) kids.push(el('span', { class: 'omap-lock', attrs: { 'aria-hidden': 'true' }, html: IC.lockSm }));
+    if (isSel) kids.push(el('span', { class: 'omap-label', text: s.name || s.id }));
+    return el('button', {
+      class: 'omap-marker t-' + typeShort(s.type) + (isSel ? ' sel' : ''), type: 'button',
+      style: extraStyle, dataset: { sig: s.id },
+      attrs: { 'aria-label': (s.name || s.id) + (s.locked ? ' · API 잠금' : '') + ' 마커', 'aria-pressed': isSel ? 'true' : 'false' },
+      on: {
+        click: function (ev) {
+          ev.stopPropagation();
+          if (MapView.justDragged) return;
+          selectSignal(s.id, { pan: false });
+        }
+      }
+    }, kids);
+  }
+  function renderOfflineMarkers() {
+    var layer = MapView.domLayer; if (!layer) return;
+    layer.textContent = '';
+    var span = MapView.spans[MapView.zoomIdx];
+    var c = MapView.center;
+    activeSignals().forEach(function (s) {
+      var x = 50 + (s.lng - c.lng) / span.lng * 100;
+      var y = 50 - (s.lat - c.lat) / span.lat * 100;
+      if (x < -8 || x > 108 || y < -8 || y > 108) return;
+      layer.appendChild(buildMarkerNode(s, State.selectedSignalId === s.id, 'left:' + x.toFixed(2) + '%;top:' + y.toFixed(2) + '%'));
+    });
+    if (State.formMode === 'add' && State.pickPreview) {
+      var p = State.pickPreview;
+      var px = 50 + (p.lng - c.lng) / span.lng * 100;
+      var py = 50 - (p.lat - c.lat) / span.lat * 100;
+      layer.appendChild(el('button', {
+        class: 'omap-marker temp', type: 'button', attrs: { 'aria-label': '선택한 위치(임시)', tabindex: '-1' },
+        style: 'left:' + px.toFixed(2) + '%;top:' + py.toFixed(2) + '%'
+      }, [el('span', { class: 'omap-pin' }, [el('i')])]));
+    }
+  }
+  function renderKakaoMarkers() {
+    var km = MapView.kakao, kMap = MapView.kMap;
+    if (!km || !kMap) return;
+    MapView.kOverlays.forEach(function (o) { try { o.setMap(null); } catch (e) {} });
+    MapView.kOverlays = [];
+    activeSignals().forEach(function (s) {
+      var isSel = State.selectedSignalId === s.id;
+      var node = buildMarkerNode(s, isSel, 'position:static;transform:none');
+      try {
+        var ov = new km.CustomOverlay({
+          map: kMap, position: new km.LatLng(s.lat, s.lng), content: node,
+          xAnchor: 0.5, yAnchor: 1, clickable: true, zIndex: isSel ? 10 : 1
+        });
+        MapView.kOverlays.push(ov);
+      } catch (e) {}
+    });
+    if (State.formMode === 'add' && State.pickPreview) {
+      var p = State.pickPreview;
+      var node2 = el('div', { class: 'omap-marker temp', style: 'position:static;transform:none' }, [el('span', { class: 'omap-pin' }, [el('i')])]);
+      try {
+        MapView.kOverlays.push(new km.CustomOverlay({ map: kMap, position: new km.LatLng(p.lat, p.lng), content: node2, xAnchor: 0.5, yAnchor: 1 }));
+      } catch (e) {}
+    }
+  }
+  MapView.render = function () {
+    if (!MapView.inited) return;
+    if (MapView.mode === 'kakao') renderKakaoMarkers(); else renderOfflineMarkers();
+  };
+  MapView.setCenter = function (lat, lng) {
+    MapView.center = { lat: lat, lng: lng };
+    if (MapView.mode === 'kakao' && MapView.kakao && MapView.kMap) {
+      try { MapView.kMap.setCenter(new MapView.kakao.LatLng(lat, lng)); } catch (e) {}
+    } else MapView.render();
+  };
+  MapView.zoom = function (delta) {
+    if (MapView.mode === 'kakao' && MapView.kMap) {
+      try {
+        var lv = MapView.kMap.getLevel();
+        MapView.kMap.setLevel(Math.min(14, Math.max(1, lv - delta)));
+      } catch (e) {}
+    } else {
+      MapView.zoomIdx = Math.min(MapView.spans.length - 1, Math.max(0, MapView.zoomIdx + delta));
+      MapView.render();
+    }
+  };
+  MapView.ensureVisible = function (lat, lng) {
+    if (MapView.mode === 'kakao') return;
+    var span = MapView.spans[MapView.zoomIdx];
+    var dLat = Math.abs(lat - MapView.center.lat), dLng = Math.abs(lng - MapView.center.lng);
+    if (dLat > span.lat * 0.45 || dLng > span.lng * 0.45) MapView.zoomIdx = Math.min(MapView.zoomIdx, 2);
+  };
+
+  /* 오프라인 지도 이벤트(드래그 이동 · 클릭 좌표) */
+  function onMapPointerDown(e) {
+    if (e.button != null && e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('.omap-marker')) return;
+    if (e.target && e.target.closest && e.target.closest('.map-ctrl')) return;
+    MapView.dragging = false;
+    MapView.justDragged = false;
+    MapView.dragStart = {
+      x: e.clientX, y: e.clientY,
+      center: { lat: MapView.center.lat, lng: MapView.center.lng },
+      moved: false
+    };
+    window.addEventListener('pointermove', onMapPointerMove);
+    window.addEventListener('pointerup', onMapPointerUp);
+  }
+  function onMapPointerMove(e) {
+    var ds = MapView.dragStart; if (!ds) return;
+    var dx = e.clientX - ds.x, dy = e.clientY - ds.y;
+    if (!ds.moved && Math.sqrt(dx * dx + dy * dy) < 5) return;
+    ds.moved = true;
+    MapView.dragging = true;
+    if (MapView.container) MapView.container.classList.add('dragging');
+    var rect = MapView.container.getBoundingClientRect();
+    var span = MapView.spans[MapView.zoomIdx];
+    var lng = ds.center.lng - dx / Math.max(1, rect.width) * span.lng;
+    var lat = ds.center.lat + dy / Math.max(1, rect.height) * span.lat;
+    MapView.center = { lat: round5(lat), lng: round5(lng) };
+    MapView.render();
+  }
+  function onMapPointerUp(e) {
+    window.removeEventListener('pointermove', onMapPointerMove);
+    window.removeEventListener('pointerup', onMapPointerUp);
+    var ds = MapView.dragStart; MapView.dragStart = null;
+    if (MapView.container) MapView.container.classList.remove('dragging');
+    if (ds && ds.moved) {
+      MapView.justDragged = true;
+      setTimeout(function () { MapView.justDragged = false; }, 60);
+      return;
+    }
+    // 짧은 클릭 → 지도 좌표 계산
+    if (!MapView.container) return;
+    var rect = MapView.container.getBoundingClientRect();
+    var fx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    var fy = (e.clientY - rect.top) / Math.max(1, rect.height);
+    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
+    var span = MapView.spans[MapView.zoomIdx];
+    var lat = MapView.center.lat + (0.5 - fy) * span.lat;
+    var lng = MapView.center.lng + (fx - 0.5) * span.lng;
+    handleMapClick(lat, lng);
+  }
+  function bindOfflineMapEvents(c) { c.addEventListener('pointerdown', onMapPointerDown); }
+  function unbindOfflineMapEvents() {
+    if (MapView.container) MapView.container.removeEventListener('pointerdown', onMapPointerDown);
+    window.removeEventListener('pointermove', onMapPointerMove);
+    window.removeEventListener('pointerup', onMapPointerUp);
+  }
+
+  /* ══════════════════════════ 작업 도우미 AI (무료 · 로컬) ══════════════════════════ */
+  function aiContextText() {
+    var s = summaryData();
+    return (State.mode === 'demo' ? '데모 데이터' : '실데이터 · Realtime') +
+      ' · 문의 ' + State.tickets.length + '(미처리 ' + s.pendingTickets + ') · 댓글 ' + State.comments.length + '(검토 대기 ' + s.cPending + ') · 보정 ' + State.edits.length + '(이상값 ' + s.anomaly + ') · 신호 ' + activeSignals().length + '개' + (deletedSignals().length ? '(삭제됨 ' + deletedSignals().length + ')' : '') + ' · 되돌리기 ' + State.undoStack.length + '단계';
+  }
+  function updateAI() {
+    var ctx = $('aiCtx'); if (ctx) ctx.textContent = '컨텍스트 · ' + aiContextText();
+  }
+  function pendingTicketsSorted() {
+    return State.tickets.filter(function (t) { return t.status === 'open' || t.status === 'in_review'; }).sort(function (a, b) {
+      var ra = a.status === 'open' ? 0 : 1, rb = b.status === 'open' ? 0 : 1;
+      return ra - rb || (new Date(a.created_at) - new Date(b.created_at));
+    });
+  }
+  function addAIMessage(role, content) {
+    var box = $('aiMsgs'); if (!box) return;
+    var wrap = el('div', { class: 'ai-msg ' + role });
+    var bubble;
+    if (role === 'bot') bubble = (content && content.nodeType === 1) ? content : el('div', { class: 'ai-bubble', text: String(content) });
+    else bubble = el('div', { class: 'ai-bubble', text: String(content) });
+    if (role === 'bot' && bubble.className.indexOf('ai-bubble') < 0) bubble.className = 'ai-bubble';
+    wrap.appendChild(bubble);
+    wrap.appendChild(el('span', { class: 'ai-time', text: fmtClock() }));
+    box.appendChild(wrap);
+    while (box.children.length > 40) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+  function pushAIBot(spec) {
+    var bubble = el('div', { class: 'ai-bubble' });
+    if (spec.lead) bubble.appendChild(el('p', { class: 'ai-lead', text: spec.lead }));
+    if (spec.lines && spec.lines.length) {
+      var lines = el('div', { class: 'ai-lines' });
+      spec.lines.forEach(function (ln) {
+        lines.appendChild(el('div', { class: 'ai-line' }, [
+          el('i', { class: 'pdot p-' + (ln.dot || 'blue') }),
+          el('span', { class: 'ltext', text: ln.text })
+        ]));
+      });
+      bubble.appendChild(lines);
+    }
+    if (spec.draft) bubble.appendChild(el('div', { class: 'ai-draft', text: spec.draft }));
+    if (spec.actions && spec.actions.length) {
+      var acts = el('div', { class: 'ai-actions' });
+      spec.actions.forEach(function (a) {
+        acts.appendChild(el('button', { class: 'ai-act' + (a.gray ? ' gray' : ''), type: 'button', text: a.label, on: { click: function () { runAIAction(a.act); } } }));
+      });
+      bubble.appendChild(acts);
+    }
+    addAIMessage('bot', bubble);
+  }
+  function buildAIGreeting() {
+    return {
+      lead: '안녕하세요! 관리자 작업 도우미예요. 이 화면 안에서만 계산하는 무료 로컬 어시스턴트라 API 비용이 0원이에요.',
+      lines: [
+        { dot: 'green', text: '지금 컨텍스트: ' + aiContextText() }
+      ],
+      actions: [{ label: '미처리 요약', act: 'summary' }, { label: '이상값 점검', act: 'anomaly' }, { label: '답변 초안', act: 'draft' }]
+    };
+  }
+  function buildSummaryResponse() {
+    var s = summaryData();
+    var lines = [], actions = [];
+    if (s.cPending > 0) {
+      lines.push({ dot: 'red', text: '숨김 대기 댓글 ' + s.cPending + '건 — 신고가 몰려 숨겨진 댓글이에요. 가장 먼저 「공개 복구」 또는 「숨김 유지」를 정해 주세요.' });
+      actions.push({ label: '댓글·신고 열기', act: 'goto:comments' });
+    }
+    if (s.pendingTickets > 0) {
+      var pend = pendingTicketsSorted();
+      var urgent = pend[0];
+      lines.push({ dot: 'amber', text: '미처리 문의 ' + s.pendingTickets + '건 (접수 ' + s.tOpen + ' · 처리 중 ' + s.tInReview + ') — 가장 오래된 건 ' + urgent.ticket_no + ' · ' + urgent.ticket_type + ' "' + truncate(urgent.description, 28) + '"' });
+      actions.push({ label: '문의·제보 열기', act: 'goto:tickets' });
+      actions.push({ label: '이 문의 답변 초안', act: 'draftFor:' + urgent.ticket_no });
+    }
+    if (s.anomaly > 0) {
+      lines.push({ dot: 'amber', text: '이상값 의심 보정 ' + s.anomaly + '건 — 상식 범위를 벗어난 신호 시간이에요. 「이상값 점검」으로 이유를 확인해 보세요.' });
+      actions.push({ label: '이상값 점검', act: 'anomaly' });
+    }
+    if (!lines.length) {
+      return { lead: '지금 처리할 일이 없어요. 문의·댓글·보정 모두 깔끔해요 ✨', actions: [{ label: '최근 보정 보기', act: 'goto:edits' }, { label: '지도 탭 열기', act: 'goto:map' }] };
+    }
+    return {
+      lead: '지금 처리할 일 ' + (s.cPending + s.pendingTickets + s.anomaly) + '건이에요.\n우선순위: ① 검토 대기 댓글 → ② 오래된 미처리 문의 → ③ 이상값 보정 순이 좋아요.',
+      lines: lines, actions: actions
+    };
+  }
+  function buildAnomalyResponse() {
+    var items = State.edits.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); })
+      .map(function (e) { return { e: e, reasons: detectAnomaly(e) }; })
+      .filter(function (x) { return x.reasons.length; });
+    if (!items.length) {
+      return { lead: '상식 범위를 벗어난 보정은 없어요.\n기준: 초록 8~90초 · 빨강 15~180초 · 점멸 3~20초 · 주기 30~240초', actions: [{ label: '최근 보정 열기', act: 'goto:edits' }] };
+    }
+    var lines = items.slice(0, 5).map(function (x) {
+      var e = x.e, cycle = e.green_sec + e.warn_sec + e.red_sec;
+      return { dot: 'amber', text: (e.editor_nick || '이웃') + ' · ' + e.signal_id + ' — 초록 ' + e.green_sec + ' / 점멸 ' + e.warn_sec + ' / 빨강 ' + e.red_sec + ' (주기 ' + cycle + '초) · ' + x.reasons.join(', ') };
+    });
+    if (items.length > 5) lines.push({ dot: 'blue', text: '외 ' + (items.length - 5) + '건 더 있어요. 최근 보정 탭에서 경고 배지로 확인하세요.' });
+    return { lead: '이상값 의심 보정 ' + items.length + '건을 찾았어요.', lines: lines, actions: [{ label: '최근 보정 보기', act: 'goto:edits' }, { label: '미처리 요약', act: 'summary' }] };
+  }
+  function makeDraft(t) {
+    var type = t.ticket_type || '문의';
+    var bodyByType = {
+      '신호 위치·누락': '말씀하신 위치의 횡단보도·신호등이 지도 데이터에서 빠져 있거나 위치가 어긋난 것으로 보여요. 공공데이터 원본과 현장 위치를 확인한 뒤 다음 업데이트에 반영하겠습니다.',
+      '시간 오차': '주민 실측 보정값과 지금 표시되는 신호 주기를 비교해 확인하고 있어요. 현장에서 다시 재신 초록·점멸·빨강 시간을 알려 주시면 더 빠르게 맞출 수 있어요.',
+      'API 잠금 신호 오류': '실시간 API와 연동된 신호라 직접 보정은 잠겨 있지만, 연동 상태를 점검하고 있어요. 지연이 계속되면 지도에 「연동 지연」 배지로 안내드릴게요.',
+      '댓글·악용 신고': '신고해 주신 댓글을 관리자가 직접 확인한 뒤 숨김 또는 공개 복구로 처리할게요. 같은 내용이 반복되면 이용이 제한될 수 있어요.',
+      '기능 건의': '남겨 주신 기능 제안은 운영 검토 목록에 올렸어요. 채택되면 업데이트 내역으로 알려드릴게요.'
+    };
+    var body = bodyByType[type] || '문의 내용을 확인했어요. 자세히 살펴본 뒤 다시 안내드릴게요.';
+    var where = [];
+    if (t.region) where.push(t.region);
+    if (t.signal_id) where.push('신호 ' + t.signal_id);
+    var whereTxt = where.length ? '[' + where.join(' · ') + '] ' : '';
+    var excerpt = truncate(String(t.description || '').replace(/\s+/g, ' '), 48);
+    return '안녕하세요, 초록불 지도 운영팀입니다.\n' + whereTxt + '「' + type + '」 문의 잘 확인했어요.\n\n' +
+      '문의하신 내용: "' + excerpt + '"\n\n' + body + '\n\n접수 번호는 ' + t.ticket_no + '예요. 추가로 알려 주실 내용이 있으면 이 번호와 함께 남겨 주세요.\n감사합니다.\n— 초록불 지도 운영팀';
+  }
+  function buildDraftResponse() {
+    var target = null;
+    if (State.selectedTicketNo) target = State.tickets.find(function (t) { return t.ticket_no === State.selectedTicketNo; }) || null;
+    if (!target) {
+      var pend = pendingTicketsSorted();
+      target = pend[0] || State.tickets.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); })[0] || null;
+    }
+    if (!target) return { lead: '답변 초안을 만들 문의가 없어요. 문의가 들어오면 여기서 바로 초안을 만들어 드릴게요.' };
+    var draft = makeDraft(target);
+    AI.lastDraft = draft; AI.lastDraftTicket = target.ticket_no;
+    var actions = [{ label: '답변 복사', act: 'copyDraft' }];
+    if (target.status === 'resolved' || target.status === 'closed') actions.push({ label: '미처리 문의로 바꾸기', act: 'draftOldest' });
+    actions.push({ label: '문의 카드 보기', act: 'showTicket:' + target.ticket_no });
+    var doneNote = (target.status === 'resolved' || target.status === 'closed') ? ' · 이미 ' + STATUS_LABEL[target.status] + '된 문의예요' : '';
+    return {
+      lead: '「' + target.ticket_no + '」 ' + (target.ticket_type || '문의') + ' 답변 초안이에요 · ' + (target.region || '지역 미지정') + (target.signal_id ? ' · ' + target.signal_id : '') + doneNote,
+      draft: draft,
+      actions: actions
+    };
+  }
+  function buildUndoResponse() {
+    if (!State.undoStack.length) {
+      return {
+        lead: '아직 되돌릴 변경이 없어요. 지도·신호 탭에서 신호를 추가·수정·삭제하면 여기에 쌓여요.',
+        actions: [{ label: '지도에서 신호 추가', act: 'addSignal' }, { label: '지도 탭 열기', act: 'goto:map' }]
+      };
+    }
+    var lines = State.undoStack.slice().reverse().slice(0, 3).map(function (e, i) {
+      return { dot: 'green', text: (i + 1) + '. ' + (UNDO_KIND[e.kind] || e.kind) + ' · ' + (e.label || e.signalId) + (e.changes && e.changes.length ? ' — ' + e.changes.join(', ') : '') + ' · ' + fmtRel(e.at) };
+    });
+    return {
+      lead: '되돌릴 수 있는 변경이 ' + State.undoStack.length + '단계 있어요. AI는 직접 바꾸지 않아요 — 버튼을 누르면 [되돌리기 실행 확인] 모달이 뜨고, [확인 후 실행]을 눌러야 1단계가 적용돼요. 실행 결과는 변경 이력(누가·언제·이전 값)에 「되돌리기」로 기록돼요.',
+      lines: lines,
+      actions: [{ label: '되돌리기 제안 (' + State.undoStack.length + ')', act: 'doUndo' }, { label: '지도 탭 열기', act: 'goto:map' }, { label: '변경 이력 보기', act: 'goto:history' }]
+    };
+  }
+  /* ── AI 쓰기 안전장치: 제안 → 관리자 확인 모달 → 실행 ──
+     작업 도우미 AI는 어떤 상태도 직접 바꾸지 않습니다.
+     쓰기가 필요한 동작은 반드시 이 확인 모달을 거쳐 [확인 후 실행]을 눌러야 적용됩니다. */
+  function openConfirmModal(spec) {
+    if (!spec) return;
+    State.proposal = {
+      kind: spec.kind || 'write',
+      title: spec.title || '관리자 확인',
+      desc: spec.desc || '',
+      lines: spec.lines || [],
+      confirmLabel: spec.confirmLabel || '확인 후 실행',
+      run: typeof spec.run === 'function' ? spec.run : null
+    };
+    $('confirmTitle').textContent = State.proposal.title;
+    $('confirmDesc').textContent = State.proposal.desc;
+    var box = $('confirmDetails'); box.textContent = '';
+    State.proposal.lines.forEach(function (ln) {
+      box.appendChild(el('div', { class: 'confirm-line' }, [
+        el('i', { class: 'pdot p-' + (ln.dot || 'amber') }),
+        el('span', { class: 'confirm-line-t', text: ln.text })
+      ]));
+    });
+    box.hidden = !State.proposal.lines.length;
+    $('confirmOkBtn').textContent = State.proposal.confirmLabel;
+    $('confirmModal').hidden = false;
+    $('confirmBackdrop').hidden = false;
+    document.body.classList.add('confirm-open');
+    try { $('confirmCancelBtn').focus({ preventScroll: true }); } catch (e) {}
+  }
+  function closeConfirmModal() {
+    State.proposal = null;
+    var m = $('confirmModal'); if (m) m.hidden = true;
+    var b = $('confirmBackdrop'); if (b) b.hidden = true;
+    document.body.classList.remove('confirm-open');
+  }
+  function onConfirmOk() {
+    var p = State.proposal;
+    if (!p) return;
+    closeConfirmModal();
+    if (p.run) p.run();
+  }
+  function onConfirmCancel() {
+    var p = State.proposal;
+    closeConfirmModal();
+    if (p && p.kind === 'undo') {
+      toast('취소했어요 · 되돌리기를 실행하지 않았어요 (상태 변화 없음)', 'info');
+      pushAIBot({ lead: '제안을 취소했어요. 아무것도 바뀌지 않았어요. 실행하려면 다시 「되돌리기 제안」을 눌러 확인 모달에서 [확인 후 실행]을 눌러 주세요.' });
+    }
+  }
+  function proposeAIUndo() {
+    if (State.mode === 'gate') return;
+    if (!State.undoStack.length) {
+      toast('되돌릴 변경이 없어요', 'info');
+      pushAIBot({ lead: '아직 되돌릴 변경이 없어요. 지도·신호 탭에서 신호를 추가·수정·삭제하면 여기에 쌓여요.', actions: [{ label: '지도 탭 열기', act: 'goto:map' }] });
+      return;
+    }
+    var e = State.undoStack[State.undoStack.length - 1];
+    var detailLines = [
+      { dot: 'amber', text: '대상 · ' + (UNDO_KIND[e.kind] || e.kind) + ' · ' + (e.label || e.signalId) + ' (' + e.signalId + ')' },
+      { dot: 'blue', text: '내용 · ' + (e.changes && e.changes.length ? e.changes.join(', ') : (UNDO_KIND[e.kind] || e.kind)) }
+    ];
+    if (e.kind === 'delete' && e.before) detailLines.push({ dot: 'green', text: '되돌리면 · ' + signalSnapshotText(e.before) + ' 복구' });
+    else if (e.kind === 'edit' && e.before) detailLines.push({ dot: 'green', text: '되돌리면(이전 값) · ' + signalSnapshotText(e.before) });
+    else if (e.kind === 'add') detailLines.push({ dot: 'green', text: '되돌리면 · 추가한 신호를 취소합니다' });
+    var remaining = State.undoStack.length;
+    openConfirmModal({
+      kind: 'undo',
+      title: '되돌리기 실행 확인 (AI 제안)',
+      desc: '작업 도우미 AI가 되돌리기 ' + remaining + '단계 중 가장 최근 변경 1건을 되돌릴 것을 제안했어요. 아직 아무것도 바뀌지 않았어요. [확인 후 실행]을 누르면 적용되고, 변경 이력(누가·언제·이전 값)에 「되돌리기 · AI 제안 → 관리자 확인 실행」으로 기록됩니다.',
+      lines: detailLines,
+      confirmLabel: '확인 후 실행 (' + (UNDO_KIND[e.kind] || e.kind) + ')',
+      run: function () {
+        var ok = undoLast({ viaAI: true, confirmed: true, origin: 'AI 제안 → 관리자 확인 실행' });
+        if (ok) {
+          pushAIBot({
+            lead: '관리자 확인 후 되돌리기를 실행했어요. 남은 되돌리기 ' + State.undoStack.length + '단계 · 변경 이력에 「되돌리기 · AI 제안 → 관리자 확인 실행」으로 기록했어요.',
+            actions: [{ label: '지도 탭 열기', act: 'goto:map' }, { label: '변경 이력 보기', act: 'goto:history' }, { label: '최근 변경 되돌리기 안내', act: 'undo' }]
+          });
+        }
+      }
+    });
+  }
+  function runQuick(act, opts) {
+    opts = opts || {};
+    if (State.mode === 'gate') return;
+    var labelMap = { summary: '미처리 요약', anomaly: '이상값 점검', draft: '답변 초안', undo: '최근 변경 되돌리기 안내' };
+    if (labelMap[act] && !opts.noUserEcho) addAIMessage('user', labelMap[act]);
+    if (act === 'summary') pushAIBot(buildSummaryResponse());
+    else if (act === 'anomaly') pushAIBot(buildAnomalyResponse());
+    else if (act === 'draft') pushAIBot(buildDraftResponse());
+    else if (act === 'undo') pushAIBot(buildUndoResponse());
+  }
+  function answerAIFree(q) {
+    if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushAIBot(buildSummaryResponse()); return; }
+    if (/이상|점검|범위|비정상/.test(q)) { pushAIBot(buildAnomalyResponse()); return; }
+    if (/답변|초안|회신|문의.*답/.test(q)) { pushAIBot(buildDraftResponse()); return; }
+    if (/되돌|undo|복구|취소|이력/i.test(q)) { pushAIBot(buildUndoResponse()); return; }
+    if (/신호|지도|추가|수정|마커/.test(q)) {
+      pushAIBot({
+        lead: '지도·신호 탭에서 신호등을 추가·수정·삭제(소프트 삭제)하고 1탭으로 되돌릴 수 있어요.',
+        lines: [
+          { dot: 'green', text: '[＋ 신호등 추가]를 누르면 지도를 클릭해 위치를 잡거나 좌표·이름·타입·시간을 직접 입력해 마커를 바로 만들 수 있어요.' },
+          { dot: 'blue', text: '목록에서 신호를 고르면 오른쪽 편집 카드에서 초록·점멸·빨강·잠금 여부·이름을 바꿔 [수정 저장]하면 돼요.' },
+          { dot: 'amber', text: '삭제는 소프트 삭제(deletedAt 표시·숨김)라 「삭제된 신호 · 복구 대기」의 [복구] 버튼이나 [↶ 되돌리기]로 되살릴 수 있어요.' }
+        ],
+        actions: [{ label: '지도 탭 열기', act: 'goto:map' }, { label: '신호등 추가', act: 'addSignal' }]
+      });
+      return;
+    }
+    pushAIBot({
+      lead: '무슨 일을 도와드릴까요? 아래 빠른 칩을 누르거나 "미처리 요약", "이상값 점검", "답변 초안", "되돌리기"처럼 말해 주세요.',
+      actions: [{ label: '미처리 요약', act: 'summary' }, { label: '이상값 점검', act: 'anomaly' }, { label: '답변 초안', act: 'draft' }, { label: '최근 변경 되돌리기 안내', act: 'undo' }]
+    });
+  }
+  function maybeCloseAINarrow() { if (window.innerWidth < 1220) closeAI(true); }
+  function runAIAction(act) {
+    if (!act) return;
+    if (act.indexOf('goto:') === 0) {
+      var tab = act.slice(5);
+      if (tab === 'history') {
+        switchTab('map');
+        State.historyOpen = true; $('historyLog').hidden = false;
+        $('historyBtn').setAttribute('aria-expanded', 'true');
+        renderMapPanel();
+        try { $('historyLog').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
+      } else if (TABS[tab]) switchTab(tab);
+      maybeCloseAINarrow();
+      return;
+    }
+    if (act.indexOf('showTicket:') === 0) {
+      var no = act.slice(10);
+      State.selectedTicketNo = no; State.filterType = 'all'; State.tab = 'tickets'; State.unseen.tickets = 0;
+      renderAll(); maybeCloseAINarrow();
+      toast('문의 카드로 이동했어요 · ' + no, 'info');
+      return;
+    }
+    if (act.indexOf('draftFor:') === 0) { State.selectedTicketNo = act.slice(9); pushAIBot(buildDraftResponse()); return; }
+    if (act === 'draftOldest') {
+      var p = pendingTicketsSorted();
+      State.selectedTicketNo = p.length ? p[0].ticket_no : null;
+      pushAIBot(buildDraftResponse());
+      return;
+    }
+    switch (act) {
+      case 'summary': case 'anomaly': case 'draft': case 'undo': runQuick(act); break;
+      case 'copyDraft':
+        if (AI.lastDraft) copyText(AI.lastDraft, '답변 초안이 복사됐어요');
+        else toast('복사할 답변 초안이 없어요. 먼저 「답변 초안」을 눌러 주세요.', 'warn');
+        break;
+      case 'doUndo':
+        /* AI는 직접 되돌리지 않습니다 — 확인 모달을 띄우는 제안만 합니다. */
+        proposeAIUndo();
+        break;
+      case 'addSignal':
+        switchTab('map'); maybeCloseAINarrow();
+        if (State.tab === 'map') openAddForm();
+        break;
+      default: break;
+    }
+  }
+  function openAI() {
+    if (State.mode === 'gate') return;
+    AI.open = true;
+    document.body.classList.add('ai-open');
+    $('aiDrawer').classList.add('open');
+    $('aiDrawer').setAttribute('aria-hidden', 'false');
+    $('aiBackdrop').hidden = window.innerWidth >= 1220;
+    if (!AI.greeted) { AI.greeted = true; pushAIBot(buildAIGreeting()); }
+    updateAI();
+  }
+  function closeAI(silent) {
+    AI.open = false;
+    document.body.classList.remove('ai-open');
+    var d = $('aiDrawer'); if (d) { d.classList.remove('open'); d.setAttribute('aria-hidden', 'true'); }
+    var bd = $('aiBackdrop'); if (bd) bd.hidden = true;
+    if (!silent) { try { var f = $('aiFab'); if (f) f.focus({ preventScroll: true }); } catch (e) {} }
+  }
+  function onAIFormSubmit(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    var q = $('aiInput').value.trim();
+    if (!q) return;
+    $('aiInput').value = '';
+    addAIMessage('user', truncate(q, 200));
+    answerAIFree(q);
+  }
+
+  /* ══════════════════════════ 새로고침 · 시뮬레이션 ══════════════════════════ */
+  async function onRefresh() {
+    if (State.mode === 'demo') { renderAll(); toast('데모 화면을 새로 고쳤어요', 'info'); return; }
+    if (State.mode !== 'live') return;
+    if (!State.index || State.indexError) loadCoverage();
+    await loadLiveData(false);
+    if (!State.loadError) toast('최신 데이터를 다시 불러왔어요', 'ok');
+    if (!State.channel) subscribeRealtime();
+  }
+  var SIM_TICKETS = [
+    { type: '시간 오차', desc: '방금 지나가는데 초록이 18초 정도였어요. 앱에는 30초로 나와요.', signal_id: 'cw-28185-2f7b1c', region: '인천광역시 미추홀구' },
+    { type: '신호 위치·누락', desc: '신설된 횡단보도가 지도에 아직 없어요. 편의점 건너편이에요.', signal_id: '', region: '대구광역시 수성구' },
+    { type: '댓글·악용 신고', desc: '같은 계정이 같은 교차로에 똑같은 글을 반복해서 올려요.', signal_id: 'c-6435', region: '전북특별자치도 전주시 덕진구' },
+    { type: 'API 잠금 신호 오류', desc: '실시간 연동 신호가 계속 「연동 지연」으로 표시돼요.', signal_id: 'api-ulsan-demo-1', region: '울산광역시 남구' },
+    { type: '기능 건의', desc: '지도에서 내가 즐겨찾기한 신호만 모아 보는 기능이 있으면 좋겠어요.', signal_id: '', region: '충청남도 천안시' }
+  ];
+  function simulateIncomingTicket() {
+    if (State.mode !== 'demo' || !DEMO_ALLOWED) return;
+    var tpl = SIM_TICKETS[State.simSeq % SIM_TICKETS.length];
+    State.simSeq++;
+    var now = new Date();
+    var no = '';
+    var guard = 0;
+    do { no = 'KR-' + ymdLocal(now) + '-' + randCode(4); guard++; } while (State.tickets.some(function (x) { return x.ticket_no === no; }) && guard < 20);
+    var t = normalizeTicket({
+      ticket_no: no, ticket_type: tpl.type, description: tpl.desc,
+      signal_id: tpl.signal_id || null, region: tpl.region, status: 'open', created_at: now.toISOString()
+    });
+    ingestTicket(t, 'sim');
+  }
+
+  /* ══════════════════════════ 이벤트 바인딩 · 부팅 ══════════════════════════ */
+  function bindEvents() {
+    $('gateForm').addEventListener('submit', onGateSubmit);
+    $('demoEnterBtn').addEventListener('click', function () { enterDemo(); });
+    $('gateLogoutBtn').addEventListener('click', onDeniedLogout);
+    $('cfgApply').addEventListener('click', onCfgApply);
+    $('cfgReset').addEventListener('click', onCfgReset);
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-tab]'), function (btn) {
+      btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-tab')); });
+    });
+    $('refreshBtn').addEventListener('click', onRefresh);
+    $('simBtn').addEventListener('click', simulateIncomingTicket);
+    $('signOutBtn').addEventListener('click', onLogoutClick);
+    $('exitBtnM').addEventListener('click', onLogoutClick);
+
+    $('ticketList').addEventListener('change', function (e) {
+      var s = e.target && e.target.closest ? e.target.closest('select.status-select') : null;
+      if (!s) return;
+      onTicketStatusChange(s.getAttribute('data-ticket'), s.value, s);
+    });
+
+    $('zoomInBtn').addEventListener('click', function () { MapView.zoom(1); });
+    $('zoomOutBtn').addEventListener('click', function () { MapView.zoom(-1); });
+    $('mapHomeBtn').addEventListener('click', function () {
+      MapView.zoomIdx = 3;
+      if (MapView.mode === 'kakao' && MapView.kMap) { try { MapView.kMap.setLevel(7); } catch (e) {} }
+      MapView.setCenter(MapView.homeCenter.lat, MapView.homeCenter.lng);
+      MapView.render();
+    });
+    $('addSignalBtn').addEventListener('click', openAddForm);
+    $('undoBtn').addEventListener('click', function () { undoLast({ origin: '지도 도구 모음' }); });
+    $('historyBtn').addEventListener('click', toggleHistory);
+    $('sigSaveBtn').addEventListener('click', onSigSaveClick);
+    $('sigDeleteBtn').addEventListener('click', onSigDeleteClick);
+    $('sigCancelBtn').addEventListener('click', cancelAddForm);
+
+    /* AI 쓰기 확인 모달 */
+    $('confirmOkBtn').addEventListener('click', onConfirmOk);
+    $('confirmCancelBtn').addEventListener('click', onConfirmCancel);
+    $('confirmCloseBtn').addEventListener('click', onConfirmCancel);
+    $('confirmBackdrop').addEventListener('click', onConfirmCancel);
+
+    $('aiFab').addEventListener('click', openAI);
+    $('aiSideBtn').addEventListener('click', openAI);
+    $('aiCloseBtn').addEventListener('click', function () { closeAI(); });
+    $('aiBackdrop').addEventListener('click', function () { closeAI(); });
+    Array.prototype.forEach.call(document.querySelectorAll('.ai-chip[data-act]'), function (b) {
+      b.addEventListener('click', function () { runQuick(b.getAttribute('data-act')); });
+    });
+    $('aiForm').addEventListener('submit', onAIFormSubmit);
+
+    window.addEventListener('resize', function () {
+      if (AI.open) $('aiBackdrop').hidden = window.innerWidth >= 1220;
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && State.proposal) { onConfirmCancel(); return; }
+      if (e.key === 'Escape' && AI.open) closeAI();
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && State.mode === 'live') checkSessionAlive();
+    });
+    window.addEventListener('hashchange', function () {
+      if (location.hash === '#demo' && DEMO_ALLOWED && State.mode === 'gate') enterDemo();
+    });
+  }
+
+  async function restoreSession() {
+    if (location.hash === '#demo') {
+      if (DEMO_ALLOWED) { enterDemo(); return; }
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    }
+    showGate({ checking: true, checkingText: '로그인 상태와 관리자 권한을 확인하고 있어요…' });
+    try {
+      var res = await State.sb.auth.getSession();
+      var session = res && res.data ? res.data.session : null;
+      if (session && session.user) { await verifyModerator(session.user); }
+      else showGate();
+    } catch (e) {
+      showGate({ message: '세션을 확인하지 못했어요. 잠시 후 다시 시도해 주세요.', info: false });
+    }
+  }
+
+  function boot() {
+    bindEvents();
+    updateDemoVisibility();
+    if (!initSupabase()) {
+      showGate({ message: 'Supabase 공개 설정을 불러오지 못했어요. 아래 "연결 대상"에서 공개 URL·publishable 키를 확인해 주세요.', info: false });
+      return;
+    }
+    restoreSession();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+
+  /* 테스트·디버그용 최소 노출 (읽기 전용 아님 — 상태 확인용) */
+  window.__krAdmin = {
+    state: State,
+    flags: { ENABLE_DEMO_PREVIEW: ENABLE_DEMO_PREVIEW, DEMO_ALLOWED: DEMO_ALLOWED, IS_LOCAL_HOST: IS_LOCAL_HOST }
+  };
+})();

@@ -1,0 +1,176 @@
+# 초록불 지도 · 관리자 콘솔 (`web-apps/kr-signal-admin/`)
+
+박대원 님이 들어 주신 피드백·수정사항·신고를 **바로바로(실시간)** 확인하고 처리하는 운영 콘솔입니다.
+기존 `web-apps/eco-signal/` 과는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
+
+- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql`(★ 미실행·승인 대기)
+- 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
+- 라이브(배포 시): `https://homy-ppd.github.io/kr-signal-admin/` (아직 배포하지 않음)
+
+---
+
+## 1. 보안 게이트 — "관리자만 들어갈 수 있게"
+
+| 단계 | 동작 |
+|---|---|
+| ① 로그인 화면 | 이메일(아이디) + 비밀번호 입력 → `supabase.auth.signInWithPassword` (`autocomplete="username"` / `current-password`). **비밀번호는 HTML/JS 어디에도 하드코딩하지 않았습니다.** |
+| ② 권한 확인 | 로그인 직후 `signal_moderators` 에서 `user_id = auth.uid()` 행을 조회(RLS: 본인 행만 SELECT). **이 확인을 통과하기 전에는 운영 테이블을 단 한 번도 요청하지 않습니다.** |
+| ③ 권한 없음 | `"관리자 권한이 없는 계정이에요"` 안내 + **로그아웃 버튼**. 앱 셸·데이터·지도·도우미 전부 차단. |
+| ④ 확인 실패 | fail-closed — 권한 테이블 조회가 오류면 자동 로그아웃 후 게이트에 머묾. |
+| ⑤ 세션 만료 | `expires_at` 타이머 + 탭 복귀 시 `getSession()` 재확인 + API 401/JWT 만료 감지 + `onAuthStateChange(SIGNED_OUT)` → "세션이 만료됐어요" 안내 후 데이터 폐기·게이트 복귀. |
+| ⑥ 로그인 시도 제한 | 연속 5회 실패 시 30초 입력 잠금(UX 보조·클라이언트) + Supabase Auth 서버 rate limit(429)·캡차 오류를 안내 문구로 변환. 진짜 제한은 Supabase Auth 서버가 담당(§1-1 ⑤). |
+| ⑦ 비밀키 금지 | 공개 메타(`supabase-url`, `supabase-anon-key`)만 사용. `service_role`/`secret` 키는 값·안내문 모두 금지(입력창에 넣어도 거부). |
+| ⑧ 실제 차단 | 브라우저 UI와 별개로 **DB RLS(`signal_moderators` + `is_moderator()`)** 가 비관리자·anon 의 접근을 차단합니다. (`supabase/admin_rls.sql`, 승인 후 실행) |
+
+### 연결된 공개 메타 (eco-signal 과 동일)
+- `supabase-url`: `https://aevucdwmfnqmxzpsnsfa.supabase.co`
+- `supabase-anon-key`: `sb_publishable_qSoPkOU-2WSMagEu2kFi5w_pqMGlw3M`
+- 게이트 하단 "연결 대상" 에서 다른 프로젝트의 **공개 URL·publishable 키**로 바꿀 수 있습니다(sessionStorage 에만 보관).
+- 카카오 키는 `index.html` 의 `<meta name="kakao-js-key" content="__KAKAO_JS_KEY__">` **자리표시자만** 있으며 저장소에 실제 키를 하드코딩하지 않습니다.
+
+### 데모 미리보기 (실데이터와 완전 분리)
+- 게이트의 **`미리보기(데모 데이터)`** 버튼(또는 `#demo`)으로 진입하며, 화면 상단에 **`데모 데이터 · 실서버 미연결`** 배지가 항상 표시됩니다.
+- 데모에서의 상태 변경·댓글 복구·지도 편집·되돌리기는 **이 화면(브라우저) 안에서만** 적용되고 서버로 전송하지 않습니다.
+- `admin.js` 최상단:
+  ```js
+  var ENABLE_DEMO_PREVIEW = true;   // 실제 배포 시 false 로 바꾸면 버튼·#demo 진입이 완전히 막힘
+  ```
+  검증 E에서 `false` 빌드로 버튼 숨김 + `#demo` 진입 차단 + 해시 제거까지 확인했습니다.
+- **로컬 호스트 가드(2차 방어선)**: `IS_LOCAL_HOST`(`localhost`·`127.0.0.1`·`::1`)가 아니면 플래그와 무관하게 `DEMO_ALLOWED=false`가 되어 데모 버튼·`#demo` 진입이 막힙니다(`DEMO_ALLOWED = ENABLE_DEMO_PREVIEW && IS_LOCAL_HOST`). GitHub Pages 같은 프로덕션 호스트에서 깜빡하고 플래그를 안 끄더라도 데모가 열리지 않습니다(검증 E2).
+
+---
+
+## 1-1. 보안 강화 점검 (누루 02:47 피드백 반영)
+
+### ① Realtime 구독도 관리자만 (RLS)
+- **postgres_changes**: 실시간 이벤트는 구독자 JWT의 **원본 테이블 SELECT RLS**를 그대로 따릅니다. `admin_rls.sql`의 `*_moderator_read` 정책으로 관리자만 전체 행을 받고, 일반 사용자는 기존 정책(본인 행·공개 댓글) 범위만 받습니다.
+- **private 채널**: 콘솔은 `sb.channel('kr-signal-admin-live', { config: { private: true } })`로 구독합니다. `admin_rls.sql` 7-b)가 `realtime.messages`에 RLS를 켜고 `kr_admin_realtime_read_moderator_only` / `kr_admin_realtime_write_moderator_only` 정책(`public.is_moderator()` + `realtime.topic() = 'kr-signal-admin-live'`)을 idempotent하게 추가하므로, 비관리자 authenticated·anon은 채널 구독 자체가 거부됩니다.
+- `realtime.messages`가 없는 프로젝트에서는 7-b 블록이 아무 것도 하지 않고 넘어갑니다(DO 블록 존재 확인).
+- 참고: Realtime Authorization은 private 채널에만 적용되며, 일반 사용자 앱의 public `postgres_changes` 구독은 각 테이블의 기존 RLS 정책이 계속 담당합니다.
+
+### ② `service_role` 키 미포함 재검증
+- 프론트 번들(`index.html`·`admin.js`·`styles.css`)에는 공개 `supabase-url`과 `sb_publishable_…` 키만 있습니다.
+- `service_role`·`sb_secret_…` 키 값, JWT(`eyJ…`) 형태 토큰은 어느 파일에도 없습니다. `admin.js`의 `service_role` 문자열은 입력 거부 가드(`looksLikeSecretKey`)에만 등장합니다.
+- 재검증 명령:
+  ```bash
+  grep -rnE "sb_secret_|eyJ[A-Za-z0-9_-]{10,}\." web-apps/kr-signal-admin/index.html web-apps/kr-signal-admin/admin.js web-apps/kr-signal-admin/styles.css
+  grep -rn "service_role" web-apps/kr-signal-admin/admin.js   # 가드(looksLikeSecretKey)만 나와야 함
+  ```
+- 공개 키로 로그인해도 서버에서는 `signal_moderators` + `is_moderator()` RLS가 권한을 판정합니다.
+
+### ③ RPC · 뷰 · 스토리지 범위
+- **RPC**: security definer 함수는 `public.is_moderator()` 하나뿐이며 `anon` 실행 권한을 회수했습니다(`grant execute … to authenticated`). 관리자용 추가 RPC를 만들 때는 반드시 `if not public.is_moderator() then raise exception` 가드를 넣습니다.
+- **뷰**: 관리자 전용 뷰를 만들지 않았습니다. 뷰를 추가하면 `security_invoker = true`로 만들어 호출자 RLS를 따르게 합니다.
+- **스토리지**: 관리자 콘솔은 스토리지를 쓰지 않습니다. 첨부 저장이 필요해지면 `public = false` 비공개 버킷 + `is_moderator()` 정책으로만 엽니다.
+- 점검용 쿼리는 `supabase/admin_rls.sql` 9)에 주석으로 있습니다(`pg_proc` security definer, `information_schema.views.security_invoker`, `storage.buckets`).
+
+### ④ 프로덕션 배포 체크리스트
+- [ ] `admin.js` 최상단 **`var ENABLE_DEMO_PREVIEW = false;`** (필수). 로컬이 아닌 호스트에서는 `IS_LOCAL_HOST` 가드가 2차로 막지만, 플래그 자체를 끄는 것이 1차 규칙입니다.
+- [ ] 배포 후 GitHub Pages 주소에서 "미리보기(데모 데이터)" 버튼이 안 보이고 `#demo`로도 진입되지 않는지 확인.
+- [ ] `supabase/admin_rls.sql` 실행 + Dashboard → Authentication → Users에서 본인 UUID로 `signal_moderators` 첫 관리자 1줄 등록.
+- [ ] `index.html`의 `__KAKAO_JS_KEY__`만 배포 빌드에서 치환(키는 도메인 제한), 공개 `supabase-url`·publishable 키는 그대로.
+- [ ] `service_role` 키·JWT·비밀번호가 저장소·번들에 없는지 위 grep으로 확인.
+- [ ] Supabase Auth Rate Limits·캡차 설정 확인(아래 ⑤).
+- [ ] HTTPS(GitHub Pages)로만 배포하고, 콘솔 에러 0·Realtime 연결됨을 실기기에서 확인.
+
+### ⑤ Supabase Auth rate limit · 캡차 · 세션 만료
+- 클라이언트의 "연속 5회 실패 → 30초 잠금"은 UX 보조일 뿐 우회 가능하므로, 서버 측 제한을 함께 켭니다.
+- **Rate Limits**: Supabase Dashboard → Authentication → Rate Limits에서 이메일 로그인 시도와 토큰 갱신 한도를 낮게 설정합니다. 429 응답은 `translateLoginError`가 "로그인 시도가 너무 많아요… (Supabase Auth 제한)"으로 안내합니다.
+- **캡차(CAPTCHA)**: Authentication → Attack Protection에서 hCaptcha/Turnstile을 켤 수 있습니다. 켜면 `signInWithPassword`에 `options.captchaToken`을 넘겨야 하므로 로그인 화면에 위젯 연동이 필요합니다(현재 빌드는 캡차 토큰 미연동 · 서버 rate limit + 클라이언트 5회 잠금으로 운영). `captcha_failed` 응답은 "보안 확인(캡차)을 통과하지 못했어요…"로 안내합니다.
+- **세션 만료**: `expires_at` 타이머 + 탭 복귀 시 `getSession()` 재확인 + API 401/JWT 만료(`PGRST301`/`PGRST303`) 감지 + `onAuthStateChange(SIGNED_OUT)` → 데이터 폐기 후 게이트 복귀(검증 D).
+
+---
+
+## 2. 화면 구성
+
+- **요약 카드 4종**(클릭하면 해당 탭 이동): 미처리 문의(접수+처리 중) · 검토 대기 댓글 · 오늘 보정 수 · API 잠금 신호(활성 접두사+개별 ID).
+- **탭 5개**
+  1. `문의·제보` — `support_tickets`, 유형 필터, 상태 셀렉트 `접수(open)`→`처리 중(in_review)`→`완료(resolved)`(+종료 closed), 신호 ID 클릭 = 복사 + 토스트, `지도에서 보기` 버튼.
+  2. `댓글·신고` — `signal_comments`/`signal_reports`, `hidden_pending_review` 우선 정렬, **`공개 복구`**(visible + report_count 0 + 신고 기록 삭제) / **`숨김 유지`**(removed) / `숨김 검토로`, 신고 사유 목록.
+  3. `최근 보정` — `signal_edits`, 닉네임·신호 ID·변경 값(초록/점멸/빨강/주기)·**신뢰도**(signal_states.confirm_count 기준 높음≥3·보통2·낮음1)·**이상값 경고**(초록 8~90초 · 빨강 15~180초 · 점멸 3~20초 · 주기 30~240초 밖).
+  4. `지도·신호` — 아래 3장.
+  5. `통계·잠금` — `data/index.json` 시도별 커버리지 막대(14개 시도, 총 104,697곳) + `locked_signal_prefixes`/`locked_signal_ids` 현황 + 지도 잠금 데모 신호.
+- **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 5탭 바(390px에서 가로 스크롤 없이 표시), 모바일 390×844에서 가로 오버플로 0.
+
+### 실시간(Realtime) — "연동 바로바로"
+- 관리자 권한 확인 후 `sb.channel(...).on('postgres_changes', …)` 로 `support_tickets` · `signal_comments` · `signal_reports` · `signal_edits` 4개 테이블을 구독합니다.
+- INSERT/UPDATE 수신 시 → 목록·요약 카드·섹션 부제·**신규 배지**·안읽음 점(다른 탭에 있을 때)이 즉시 갱신되고 **토스트**가 뜹니다. (예: "실시간 수신 · 새 문의 KR-…", "신고 누적으로 댓글이 숨겨졌어요", "실시간 수신 · 새 보정 … 이상값 의심")
+- 헤더 상태 점: `실시간 연결됨`(초록) / `실시간 연결 중…` / `실시간 재연결 중…`(빨강) / `실시간 연결 끊김` / 데모는 `데모 · 실시간 시뮬레이션`.
+- 재연결(`SUBSCRIBED` 복귀) 시 놓친 변경을 채우도록 조용히 전체 재동기화합니다.
+- 실시간 이벤트도 구독자 JWT 의 SELECT RLS 를 따르므로, 관리자 정책이 있는 계정만 전체 행을 받습니다.
+- **데모 모드**: 섹션 바의 **`＋ 새 문의 실시간 수신 시뮬레이션`** 버튼 1개로 실시간 수신과 동일한 경로(`ingestTicket`)를 실행해 목록·요약·신규 배지·토스트·안읽음 점을 바로 검증할 수 있습니다.
+
+### 지도·신호 (추가 · 수정 · 삭제 · 되돌리기)
+- **카카오맵**: `index.html` 의 `__KAKAO_JS_KEY__` 자리표시자를 배포 빌드에서 치환하면 `https://dapi.kakao.com/v2/maps/sdk.js` 를 지도 탭 첫 진입 시 지연 로드합니다. 키가 없거나(자리표시자) 로드 실패 시 **오프라인 지도(격자·도로 배경 + 좌표 투영 마커)** 로 폴백합니다. 두 모드 모두 같은 마커 DOM(`CustomOverlay`)을 씁니다.
+- **문의·신호 목록 클릭 → 즉시 이동·강조**: `문의·제보` 카드의 `지도에서 보기`, 지도 탭의 `문의·제보 위치` 목록, `신호 목록` 모두 해당 좌표로 중심 이동 + 선택 마커 링/라벨 + 편집 카드 갱신.
+- **`＋ 신호등 추가`**: 추가 모드에서 **지도를 클릭**하면 그 위치 좌표가 자동 입력(임시 마커 표시), 또는 위도/경도·이름·타입(횡단보도/교차로/OSM)·초록/점멸/빨강·API 잠금을 직접 입력. 유효성 검사 후 마커·목록 즉시 추가(자동 ID `cw-|sg-|o-admin-xxxx`).
+- **수정**: 신호 목록의 `수정` 또는 마커 클릭 → 편집 카드에서 이름·타입·초록·점멸·빨강·잠금 여부·좌표를 바꿔 `수정 저장` → 마커·라벨·목록에 즉시 반영.
+- **삭제(소프트 삭제)**: 편집 카드의 `삭제` → 하드 삭제하지 않고 `deletedAt`·`deletedBy`를 찍어 목록·지도·마커에서 숨깁니다.
+- **삭제된 신호 · 복구 대기**: 신호 목록 아래에 `deletedAt`(누가·언제)과 **`복구`** 버튼이 있는 목록이 표시됩니다. `복구`를 누르면 즉시 되살아나고 감사 로그에 `복구`로 기록됩니다(이미 복구된 신호의 대기 중 삭제 Undo 항목은 자동 정리).
+- **`↶ 되돌리기(Undo)`**: 추가/수정/삭제를 스택(최대 30)에 쌓아 두고 1탭으로 원상복구. 삭제 Undo는 `deletedAt`을 해제해 복구합니다. 버튼에 남은 단계 수 표시.
+- **`변경 이력 · 감사 로그`**: 추가·수정·삭제·복구·되돌리기 로그(최근 50건)를 **누가 · 언제(절대시각+상대시각) · 이전 값(이름·id·타입·초록/점멸/빨강·좌표·잠금·deletedAt)**과 함께 펼쳐 봅니다. AI가 제안해 관리자 확인을 거친 실행은 `AI 제안 → 관리자 확인 실행`으로 표기됩니다. 모든 변경은 토스트로도 안내합니다.
+- **저장 위치**: 지도 작업 공간(신호 목록 + 변경 이력)은 이 브라우저의 `localStorage`(`kr_admin_ws_v1_demo` / `kr_admin_ws_v1_live`)에 저장됩니다. **DB에는 신호 이름·좌표 테이블이 아직 없어**(schema.sql 참고) 지도 작업은 서버로 전송하지 않는 관리자 초안입니다. 되돌리기 스택은 새로고침 시 초기화됩니다.
+- 지도 조작: 드래그 이동(오프라인), `＋/－` 확대·축소, 홈 버튼(에코시티).
+
+### 관리자 개인 작업 도우미 AI (무료 · 로컬)
+- 우측 도킹 드로어(≥1220px) / 오버레이 드로어(<1220px, 모바일은 배경 탭·Escape로 닫기), 플로팅 `작업 도우미` 버튼과 사이드바 `작업 도우미 AI`.
+- **외부 API 호출 0회 · API 비용 0원**: 현재 상태(실데이터/데모, 문의·댓글·보정·신호·되돌리기 스택)를 컨텍스트로 사용하는 로컬 규칙 기반 어시스턴트입니다.
+- 빠른 칩 4개 + 자유 질문(키워드 매칭):
+  1. **`미처리 요약`** — 검토 대기 댓글·미처리 문의·이상값 건수와 우선순위(① 댓글→② 오래된 문의→③ 이상값) 브리핑 + 바로가기 칩.
+  2. **`이상값 점검`** — 범위를 벗어난 보정 즉시 추출(닉네임·신호·값·사유).
+  3. **`답변 초안`** — 선택된 문의(없으면 가장 오래된 미처리 문의) 유형별 친절한 답변 문구 생성 + `답변 복사`·`문의 카드 보기`·`미처리 문의로 바꾸기`.
+  4. **`최근 변경 되돌리기 안내`** — 되돌리기 스택 요약 + `되돌리기 제안 (N)`·`지도 탭 열기`·`변경 이력 보기` 칩.
+- **AI 쓰기 안전장치(제안 → 관리자 확인 모달 → 실행)**: 작업 도우미 AI는 어떤 상태도 직접 바꾸지 않습니다. `되돌리기 제안 (N)`을 누르면 **확인 모달**(대상·내용·되돌리면 이전 값·감사 로그 안내)만 뜨고 아무것도 바뀌지 않습니다. 모달의 **`확인 후 실행`**을 눌러야 `undoLast({ viaAI: true, confirmed: true })`가 실행되며, `확인` 없이 AI 경로로 호출하면 코드가 거부합니다. 실행 결과는 감사 로그에 `되돌리기 · AI 제안 → 관리자 확인 실행`(누가·언제·이전 값)으로 기록됩니다. `취소`/배경 클릭/Escape는 상태 변화 없이 닫힙니다. (지도 도구 모음의 Undo는 관리자가 직접 누르는 버튼이라 바로 실행됩니다.) `신호등 추가` 칩은 추가 입력 폼을 여는 이동 동작일 뿐 저장하지 않습니다(저장은 관리자가 [신호 추가]를 눌러야 적용).
+- 모든 응답은 즉시 재계산되어 실시간 변경·되돌리기 결과가 다음 답변에 반영됩니다.
+
+---
+
+## 3. Supabase SQL — `supabase/admin_rls.sql` (★ 미실행 · 승인 대기)
+
+아직 Supabase에서 **실행하지 않았습니다.** 박대원 님 승인 후 SQL Editor 에서 실행해 주세요.
+
+- 실행 순서: `schema.sql` → `lock_api_signals.sql` → (`rate_limit_patch.sql`) → `kr_features.sql` → **`admin_rls.sql`** (여러 번 실행해도 안전)
+- 내용
+  1. `signal_moderators(user_id uuid pk references auth.users, role text check admin|moderator, note, created_at)` + RLS(본인 행만 SELECT, 변경 권한 회수)
+  2. `is_moderator()` (security definer, anon 실행 불가)
+  3. `support_tickets`: 관리자 SELECT/UPDATE + `update (status)` 컬럼 그랜트만
+  4. `signal_comments`: 관리자 SELECT/UPDATE + `update (moderation_status, report_count)` 컬럼 그랜트만
+  5. `signal_reports`: 관리자 SELECT + DELETE(공개 복구 시 신고 기록 정리)
+  6. `locked_signal_prefixes`·`locked_signal_ids`: 읽기 공개 유지 + 관리자 INSERT/UPDATE/DELETE 정책·그랜트
+  7. `supabase_realtime` publication 에 `support_tickets`·`signal_comments`·`signal_reports`·`signal_edits` idempotent 추가 + `replica identity full`
+  7-b. **Realtime 채널 구독 RLS**: `realtime.messages` RLS 켬 + `kr_admin_realtime_read_moderator_only` / `kr_admin_realtime_write_moderator_only` 정책(`is_moderator()` + `realtime.topic() = 'kr-signal-admin-live'`) → private 채널(`config.private=true`)은 관리자만 구독
+  8. 첫 관리자 등록 **1줄 주석 템플릿**(실제 UUID 추측 금지 — Dashboard→Authentication→Users 에서 복사):
+     ```sql
+     -- insert into public.signal_moderators (user_id, role)
+     -- values ('PASTE-YOUR-AUTH-USER-UUID-HERE', 'admin')
+     -- on conflict (user_id) do update set role = excluded.role;
+     ```
+  9. 검증용 주석 쿼리 (7-b realtime.messages 정책 · RPC/뷰/스토리지 점검 포함).
+
+> SQL 실행 + 첫 관리자 등록 전까지는 실제 로그인(관리자 권한 확인)이 동작하지 않습니다. 그동안은 **데모 미리보기**로 화면을 확인할 수 있습니다.
+
+---
+
+## 4. 검증 결과 (Playwright · Chromium headless)
+
+- 스크립트: `/workspace/web-apps/kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`)
+- 최종 결과: **225 passed / 0 failed** — `kr-signal-admin-verify/verify_report.json`
+- 스크린샷
+  - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
+  - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
+- 커버 범위
+  - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성.
+  - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내)** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
+  - **C 모바일 390×844**: 5탭 표시, 카드 2×2, 터치 높이(탭 46/시뮬 38/칩 34/상태 30/버튼 36+), 탭별 오버플로 0, 지도 추가·수정·Undo, **AI 확인 모달 뷰포트 내 표시·취소(상태 변화 0)**, AI 열기·응답·배경 탭 닫기, 댓글 복구.
+  - **D 실서버 흐름(fake Supabase 주입, 실제 네트워크 0)**: 잘못된 비밀번호, 연속 실패 잠금 안내, **권한 없는 계정 → "관리자 권한이 없는 계정이에요" + 로그아웃 버튼 + 운영 테이블 요청 0**, 관리자 로그인 → `실시간 연결됨` + **Realtime 채널 `{ config: { private: true } }` 구독 확인**, 데이터 로드·신뢰도, Realtime INSERT/UPDATE(문의·댓글·신고·보정), 실서버 UPDATE/DELETE 호출, UPDATE 실패 롤백, 채널 오류→재연결, 세션 만료→게이트 복귀, 권한 테이블 오류 fail-closed.
+  - **E**: `ENABLE_DEMO_PREVIEW=false` 빌드에서 데모 버튼 숨김·`#demo` 차단.
+  - **E2**: `ENABLE_DEMO_PREVIEW=true` 그대로인 빌드를 로컬 아닌 호스트(`admin.example.test`)로 열었을 때 `DEMO_ALLOWED=false`·버튼 숨김·`#demo` 차단(프로덕션 호스트 가드).
+  - **F**: 최종 스크린샷 2장 + 해당 화면 콘솔 에러 0.
+
+### 아직 확인/진행하지 않은 것
+- **SQL 미실행**: `supabase/admin_rls.sql` 실행과 박대원 님 계정 첫 관리자 등록은 승인 후 진행.
+- **Realtime private 채널·realtime.messages RLS(7-b)** 도 같은 SQL에 포함되어 있어, SQL 실행 전에는 실제 Realtime 구독이 승인되지 않습니다. 위 D는 fake 클라이언트로 `private:true` 옵션·흐름만 검증한 것이므로, SQL 실행 후 실제 프로젝트에서 `실시간 연결됨`을 한 번 더 확인해야 합니다.
+- **실제 Supabase 로그인/Realtime 실연동**은 SQL 실행 전이라 실서버에서 확인하지 못했고, 위 D는 fake 클라이언트로 클라이언트 로직·권한 분기를 검증한 것입니다.
+- **카카오 실지도**는 `__KAKAO_JS_KEY__` 주입 후에만 동작(로컬·검증은 오프라인 지도 폴백). 실기기 회전/마커 확인 필요.
+- **지도 신호 추가/수정의 DB 저장**은 신호 좌표 테이블이 아직 없어 브라우저 작업 공간(로컬)에만 저장됩니다. 서버 반영이 필요하면 별도 테이블 + SQL 패치가 다음 단계입니다.
+- 배포(GitHub Pages)는 하지 않았습니다.
