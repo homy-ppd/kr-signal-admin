@@ -83,6 +83,7 @@
     selectedTicketNo: null,
     signals: [], selectedSignalId: null, formMode: 'edit',
     undoStack: [], history: [], historyOpen: false, proposal: null,
+    aiMessages: [],   // 작업 도우미 AI 대화 기록(후속 질문 「이 신호」의 ID 해석용 · role·text)
     pickPreview: null, mapFocus: null,
     simSeq: 0,
     loginFails: 0, loginLockUntil: 0, sessionTimer: null,
@@ -2687,6 +2688,12 @@
     if (role === 'bot' && bubble.className.indexOf('ai-bubble') < 0) bubble.className = 'ai-bubble';
     wrap.appendChild(bubble);
     wrap.appendChild(el('span', { class: 'ai-time', text: fmtClock() }));
+    /* 후속 질문(「지금 이 신호는 보행자 신호등이야?」)에서 직전 메시지의 신호 ID를 찾을 수 있게 텍스트도 보관 */
+    try {
+      if (!Array.isArray(State.aiMessages)) State.aiMessages = [];
+      State.aiMessages.push({ role: role, text: truncate(String(bubble.textContent || '').replace(/\s+/g, ' ').trim(), 1200) });
+      while (State.aiMessages.length > 40) State.aiMessages.shift();
+    } catch (e) {}
     box.appendChild(wrap);
     while (box.children.length > 40) { aiMiniMapCleanupNode(box.firstChild); box.removeChild(box.firstChild); }
     box.scrollTop = box.scrollHeight;
@@ -2772,7 +2779,117 @@
     'https://homy-ppd.github.io/kr-signal/data/'
   ];
   var SIGNAL_SHARD_CACHE = {};
-  var SIGNAL_LOOKUP_NOTE = '질문에 나온 신호 ID를 초록불 지도 공개 데이터에서 조회한 결과입니다. found=true 인 항목은 location 문자열과 좌표·도로명·지번·shareUrl 을 그대로 근거로 위치를 답하세요. found=false 이면 그 사유를 솔직히 말하고 위치를 추측하지 마세요.';
+  /* 관리자 콘솔 실제 탭(화면에 보이는 이름) — AI 가 없는 탭(예: 「신호 검색」)을 지어내지 않도록 컨텍스트에 싣는다. */
+  var AI_TAB_LABELS = ['문의·제보', '댓글·신고', '최근 보정', '지도·신호', '통계·잠금', '회원', '운영진', '주요 지역'];
+  var AI_TABS_NOTE = '관리자 콘솔의 실제 탭은 availableTabs 8개뿐입니다. availableTabs 에 없는 탭 이름(예: 신호 검색)을 절대 지어내지 마세요. 신호 유형(보행/차량)·출처·좌표는 signalLookup 필드로 답하세요.';
+  var SIGNAL_LOOKUP_NOTE = '질문(또는 직전 대화의 「이 신호」·「그거」)에 나온 신호 ID를 초록불 지도 공개 데이터에서 조회한 결과입니다. signalLookup[i]의 found=true 항목은 id·kind·source·signalTypeLabel·hasPedSignal·pedSignalLabel·hasVehicleSignal·isVehicleOnly·vehicleSignalCount·pedestrianSignalCount·features·officialTime·greenSec·redSec·coordNote·location·shareUrl·baseDate 를 그대로 근거로 답하세요. 「보행자 신호등이야, 아님 자동차 신호등이야?」 질문은 signalTypeLabel·hasPedSignal·isVehicleOnly 로 바로 답하세요(isVehicleOnly=true 면 차량 신호등 전용, hasPedSignal=true·pedSignalLabel=있음 이면 보행신호등이 포함된 지점). 출처·좌표 오차 질문은 source·coordNote 로 답하세요(표준데이터는 지번 주소 기준이라 건물 쪽으로 오차 가능, OSM·T-GIS 는 실제 도로·신호등 노드 좌표). found=false 이면 그 사유만 솔직히 말하고 위치·유형을 추측하지 마세요. availableTabs 에 없는 탭(특히 「신호 검색」)이나 없는 버튼을 안내하지 말고, 신호 유형·출처·좌표는 이미 signalLookup 에 있으니 「다른 탭에서 확인하세요」라고 안내하지 마세요.';
+  /* 신호 행 디코더가 쓰는 출처·좌표 정확도 문구 (초록불 지도 앱 parseShard·전국 데이터 빌드 기준) */
+  var SIGNAL_SRC = {
+    sg: '전국신호등표준데이터(행안부 15028198 · 지자체 제출 · 지번 기준이라 실제 위치와 오차 있을 수 있음)',
+    cw: '전국횡단보도표준데이터(행안부 15028201 · 지자체 제출 · 지번 기준이라 실제 위치와 오차 있을 수 있음)',
+    tgis: '서울특별시 T-GIS 신호등 위치정보(15113147 · 공공누리 제1유형)',
+    osmSg: 'OpenStreetMap(© OpenStreetMap contributors · ODbL · highway=traffic_signals · 기여자 태그 기준)',
+    osmCw: 'OpenStreetMap(© OpenStreetMap contributors · ODbL · highway=crossing · 기여자 태그 기준)',
+    ecoCw: '전북특별자치도 횡단보도 현황(2021-09-30 · 공공누리 제2유형 · 로드뷰 기반 실측)',
+    ecoSg: '전북특별자치도 신호등 현황 공간정보(2021-10-30 · 공공누리 제2유형 · 관리번호 66개 그룹)',
+    ecoOsm: 'OpenStreetMap 보완(© OpenStreetMap contributors · ODbL · 2026-12 현재)'
+  };
+  var SIGNAL_COORD_NOTE = {
+    std: '지번 주소 중심 좌표라 실제 신호등·횡단보도 위치와 수 m~수십 m 오차 있을 수 있음',
+    tgis: 'T-GIS 원본 좌표(EPSG:5186 → WGS84 · 약 1m 그룹)',
+    osm: 'OpenStreetMap 실제 도로·횡단보도 노드 좌표',
+    eco: '카카오·네이버 로드뷰 기반 실측 좌표'
+  };
+  function decodeSignalFeatures(flags, isCw) {
+    var f = Number(flags) || 0, out = [];
+    if (isCw) {
+      if (f & 2) out.push('음향신호기');
+      if (f & 4) out.push('보행자 작동');
+      if (f & 8) out.push('교통섬');
+      if (f & 16) out.push('보도턱 낮춤');
+      if (f & 32) out.push('점자블록');
+      if (f & 64) out.push('고원식');
+      if (f & 128) out.push('자전거겸용');
+    } else {
+      if (f & 2) out.push('음향신호기');
+      if (f & 4) out.push('보행자 작동');
+      if (f & 8) out.push('잔여시간표시기');
+      if (f & 16) out.push('야간 점멸');
+    }
+    return out;
+  }
+  /* sg 행 flags(r[5]) 비트: 1 보행자신호등 · 2 음향 · 4 보행자작동 · 8 잔여시간표시기 · 16 야간점멸 · 64 차량신호등
+     r[6]/r[7]/r[8] = 차량/보행/기타 신호등 수(표준데이터 TFCLGHT_SE 1/2/기타 행 수, T-GIS 보행등/그 외) */
+  function signalSgTypeInfo(flags, veh, ped, other, srcKind) {
+    var f = Number(flags) || 0;
+    var v = Number(veh) || 0, p = Number(ped) || 0, o = Number(other) || 0;
+    var hasPed = !!(f & 1), hasVeh = !!(f & 64);
+    if (srcKind === 'osm') {
+      return {
+        hasPedSignal: null, pedSignalLabel: '미표기', hasVehicleSignal: null, isVehicleOnly: false,
+        signalTypeLabel: 'OpenStreetMap 신호등 노드(highway=traffic_signals — OSM 태그에 보행·차량 신호 구분 없음, 현장 확인 필요)'
+      };
+    }
+    var label;
+    if (p > 0 && v > 0) label = '차량·보행 신호등이 함께 있는 신호등 지점(보행등 ' + p + '기 · 차량등 ' + v + '기' + (o > 0 ? ' · 기타 ' + o + '기' : '') + ')';
+    else if (p > 0) label = '보행자 신호등(공공데이터상 보행등 ' + p + '기 · 차량등 0기' + (o > 0 ? ' · 기타 ' + o + '기' : '') + '. 현장에 차량 신호등이 더 있을 수 있음)';
+    else if (v > 0) label = '차량 신호등(공공데이터상 차량등 ' + v + '기 · 보행등 0기 — 보행신호등 없음' + (o > 0 ? ' · 기타 ' + o + '기' : '') + ')';
+    else if (hasPed && !hasVeh) label = '보행자 신호등(보행신호 있음 · 차량신호 없음)';
+    else if (hasVeh && !hasPed) label = '차량 신호등(차량신호 있음 · 보행신호 없음)';
+    else if (hasPed && hasVeh) label = '차량·보행 신호등이 함께 있는 신호등 지점';
+    else label = '신호등 지점(보행·차량 신호 구분 정보 없음)';
+    return {
+      hasPedSignal: hasPed, pedSignalLabel: hasPed ? '있음' : '없음',
+      hasVehicleSignal: hasVeh, isVehicleOnly: !!(hasVeh && !hasPed),
+      signalTypeLabel: label
+    };
+  }
+  /* cw 행 flags(r[5]) 비트: 1 보행신호등 · 2 음향 · 4 보행자작동 · 8 교통섬 · 16 보도턱낮춤 · 32 점자블록 · 64 고원식 · 128 자전거겸용 */
+  function signalCwTypeInfo(flags, kindName, srcKind) {
+    var f = Number(flags) || 0;
+    var hasPed = !!(f & 1);
+    if (srcKind === 'osm') {
+      return {
+        hasPedSignal: hasPed, pedSignalLabel: hasPed ? '있음' : '없음', hasVehicleSignal: null, isVehicleOnly: false,
+        signalTypeLabel: '횡단보도(OpenStreetMap highway=crossing · 신호 태그 ' + (hasPed ? '있음 → 보행신호 횡단보도' : '없음 → 신호 표기 없는 횡단보도') + ' · 기여자 태그 기준)'
+      };
+    }
+    return {
+      hasPedSignal: hasPed, pedSignalLabel: hasPed ? '있음' : '없음', hasVehicleSignal: null, isVehicleOnly: false,
+      signalTypeLabel: '횡단보도(' + (hasPed ? '보행신호등 있음' : '보행신호등 없음 — 무신호 횡단보도') + (kindName ? ' · 유형 ' + kindName : '') + ')'
+    };
+  }
+  function parseSimpleSignalTime(t) {
+    if (!t) return null;
+    var parts = String(t).split('+').map(function (x) { return parseInt(x, 10); }).filter(function (x) { return isFinite(x); });
+    if (parts.length === 2 && parts[0] >= 5 && parts[1] >= 5) return { greenSec: Math.min(180, parts[0]), redSec: Math.min(300, parts[1]) };
+    if (parts.length === 3 && parts[0] >= 5 && parts[2] >= 5) return { greenSec: Math.min(180, parts[0]), redSec: Math.min(300, parts[2]) };
+    return null;
+  }
+  /* 후속 질문(「이 신호는 보행자 신호등이야?」)에서 직전 3개 메시지의 가장 최근 신호 ID를 찾는다. */
+  var AI_RECENT_ID_SCAN = 3;
+  var AI_SIGNAL_FOLLOWUP_RE = /(?:이|그|저|해당|방금|위)\s*신호|신호등|보행자?\s*신호|보행\s*신호|차량|자동차|보행|신호\s*유형|신호\s*종류|무슨\s*신호|어떤\s*신호|신호야|신호인|그거|저거|이거|여기|출처|좌표|기준일|공유\s*링크|위치|어디/;
+  function recentSignalIdsForFollowUp(q) {
+    var msgs = Array.isArray(State.aiMessages) ? State.aiMessages : [];
+    var end = msgs.length - 1;
+    if (end >= 0 && msgs[end] && msgs[end].role === 'user') {
+      var lastTxt = String(msgs[end].text || '').trim();
+      var cur = String(q || '').replace(/\s+/g, ' ').trim();
+      if (lastTxt && (lastTxt === cur || cur.indexOf(lastTxt) === 0)) end--;
+    }
+    var out = [], scanned = 0;
+    for (var i = end; i >= 0 && scanned < AI_RECENT_ID_SCAN; i--) {
+      var m = msgs[i];
+      if (!m || !m.text) continue;
+      scanned++;
+      var ids = extractSignalIds(m.text);
+      if (ids.length) {
+        for (var k = 0; k < ids.length && out.length < 5; k++) if (out.indexOf(ids[k]) < 0) out.push(ids[k]);
+        break;
+      }
+    }
+    return out;
+  }
   function signalRegionInfo(id) {
     var sid = String(id || '').trim();
     if (!sid) return null;
@@ -2842,18 +2959,20 @@
     var raw = shard.raw || {};
     var reg = shard.region || {};
     var regionName = signalRegionLabel(id) || String(reg.label || ((reg.sido || raw.sido || '') + ' ' + (reg.sigungu || raw.sigungu || '')).trim());
-    function build(lat, lng, kind, road, jibun) {
+    function build(lat, lng, kind, road, jibun, extra) {
       var la = Number(lat), ln = Number(lng);
       if (!isFinite(la) || !isFinite(ln)) return null;
       var jb = String(jibun || '').trim(), rd = String(road || '').trim();
       var loc = (regionName || '지역 미상') + ' · ' + (jb ? (jb + ' 부근') : '좌표 지점') +
         '(위도 ' + la + ', 경도 ' + ln + ')' + (rd ? ' · 도로명 ' + rd : '');
-      return {
+      var out = {
         id: id, found: true, kind: kind, lat: la, lng: ln,
         region: regionName || '', sido: String(reg.sido || raw.sido || ''), sigungu: String(reg.sigungu || raw.sigungu || ''),
         road: rd, jibun: jb, location: loc,
         shareUrl: SIGNAL_SHARE_URL + encodeURIComponent(id)
       };
+      if (extra) for (var key in extra) if (Object.prototype.hasOwnProperty.call(extra, key) && extra[key] !== undefined) out[key] = extra[key];
+      return out;
     }
     /* 레거시(eco-legacy.json): crosswalks · signals · osm{crosswalks, signals} */
     if (Array.isArray(raw.crosswalks) || Array.isArray(raw.signals) || raw.osm) {
@@ -2862,37 +2981,126 @@
         var cseq = id.slice(2);
         for (i = 0; i < (raw.crosswalks || []).length; i++) {
           r = raw.crosswalks[i];
-          if (String(r.seq) === cseq) return build(r.lat, r.lon, '횡단보도', r.road || r.name || '', r.jibun || '');
+          if (String(r.seq) === cseq) {
+            /* 레거시 crosswalks: ped=보행신호 여부 · type=횡단보도 유형 · island/curbRamp/braille/raised/bike */
+            var cFlags = r.ped ? 1 : 0;
+            var cFeat = [];
+            if (r.island) cFeat.push('교통섬');
+            if (r.curbRamp) cFeat.push('보도턱 낮춤');
+            if (r.braille) cFeat.push('점자블록');
+            if (r.raised) cFeat.push('고원식');
+            if (r.bike) cFeat.push('자전거겸용');
+            var cExtra = Object.assign({
+              source: SIGNAL_SRC.ecoCw, baseDate: String(r.baseDate || '2021-09-30'), flags: cFlags,
+              features: cFeat, coordNote: SIGNAL_COORD_NOTE.eco,
+              crosswalkKind: r.type || '',
+              widthM: r.widthM != null ? r.widthM : undefined, lengthM: r.lengthM != null ? r.lengthM : undefined,
+              lanes: r.lanes != null ? r.lanes : undefined
+            }, signalCwTypeInfo(cFlags, r.type || '', 'std'));
+            return build(r.lat, r.lon, '횡단보도', r.road || r.name || '', r.jibun || '', cExtra);
+          }
         }
       } else if (id.indexOf('s-') === 0) {
         var sno = id.slice(2);
         for (i = 0; i < (raw.signals || []).length; i++) {
           r = raw.signals[i];
-          if (String(r.no) === sno) return build(r.lat, r.lon, '신호등 지점', r.road || '', r.jibun || '');
+          if (String(r.no) === sno) {
+            /* 레거시 signals: vehicleHeads/pedHeads(헤드 수) · nightBlink · audibleSignal · pedPushButton · countdownTimer */
+            var sPed = Number(r.pedHeads) || 0, sVeh = Number(r.vehicleHeads) || 0;
+            var sFlags = (sPed > 0 ? 1 : 0) | (r.audibleSignal ? 2 : 0) | (r.pedPushButton ? 4 : 0) | (r.countdownTimer ? 8 : 0) | (r.nightBlink ? 16 : 0) | (sVeh > 0 ? 64 : 0);
+            var sExtra = Object.assign({
+              source: SIGNAL_SRC.ecoSg, baseDate: String(r.baseDate || '2021-10-30'), flags: sFlags,
+              vehicleSignalCount: sVeh, pedestrianSignalCount: sPed,
+              features: decodeSignalFeatures(sFlags, false), coordNote: SIGNAL_COORD_NOTE.eco,
+              sequence: r.sequence || undefined
+            }, signalSgTypeInfo(sFlags, sVeh, sPed, 0, 'std'));
+            return build(r.lat, r.lon, '신호등 지점', r.road || '', r.jibun || '', sExtra);
+          }
         }
       } else if (id.indexOf('o-') === 0 && raw.osm) {
         var oid = id.slice(2), ocs = raw.osm.crosswalks || [], oss = raw.osm.signals || [];
-        for (i = 0; i < ocs.length; i++) if (String(ocs[i].osmId || '') === oid) return build(ocs[i].lat, ocs[i].lon, '횡단보도(OSM)', ocs[i].road || ocs[i].name || '', '');
-        for (i = 0; i < oss.length; i++) if (String(oss[i].osmId || '') === oid) return build(oss[i].lat, oss[i].lon, '신호등 지점(OSM)', oss[i].road || oss[i].name || '', '');
+        for (i = 0; i < ocs.length; i++) if (String(ocs[i].osmId || '') === oid) {
+          /* 초록불 지도 앱 parseShard 레거시 osm crosswalks: flags 1(보행신호 있음으로 표시) */
+          var oCwFlags = 1;
+          return build(ocs[i].lat, ocs[i].lon, '횡단보도(OSM)', ocs[i].road || ocs[i].name || '', '', Object.assign({
+            source: SIGNAL_SRC.ecoOsm, baseDate: '2026-12 (OSM)', flags: oCwFlags, features: [], coordNote: SIGNAL_COORD_NOTE.osm
+          }, signalCwTypeInfo(oCwFlags, '', 'osm')));
+        }
+        for (i = 0; i < oss.length; i++) if (String(oss[i].osmId || '') === oid) {
+          /* 초록불 지도 앱 parseShard 레거시 osm signals: flags 1|64 · veh 1 · ped 1 로 표시 */
+          var oSgFlags = 1 | 64;
+          return build(oss[i].lat, oss[i].lon, '신호등 지점(OSM)', oss[i].road || oss[i].name || '', '', Object.assign({
+            source: SIGNAL_SRC.ecoOsm, baseDate: '2026-12 (OSM)', flags: oSgFlags,
+            vehicleSignalCount: 1, pedestrianSignalCount: 1, features: [], coordNote: SIGNAL_COORD_NOTE.osm
+          }, signalSgTypeInfo(oSgFlags, 1, 1, 0, 'std')));
+        }
       }
       return null;
     }
-    /* 일반 샤드: sg/cw 배열 행 [id, lat, lng, roadIdx, jibun, flags, ...] */
-    var roads = raw.roads || [];
+    /* 일반 샤드 행 형식(초록불 지도 앱 app.js parseShard 와 동일):
+       sg: [id, lat, lon, roadIdx, jibun, flags, veh, ped, other, timeIdx]
+       cw: [id, lat, lon, roadIdx, jibun, flags, kind, width, length, lanes, green, red] */
+    var roads = raw.roads || [], times = raw.times || [];
     var sg = raw.sg || [], cw = raw.cw || [];
+    var baseDate = String(raw.baseDate || reg.baseDate || '');
     var k;
     for (k = 0; k < sg.length; k++) {
       var row = sg[k];
-      if (row && row[0] === id) return build(row[1], row[2], '신호등 지점', roads[row[3]] || '', row[4] || '');
+      if (!row || row[0] !== id) continue;
+      var isOsm = String(id).indexOf('osm-') === 0, isTgis = String(id).indexOf('tgis-') === 0;
+      var sFl = Number(row[5]) || 0;
+      var sV = Number(row[6]) || 0, sP = Number(row[7]) || 0, sO = Number(row[8]) || 0;
+      var sgExtra = {
+        source: isOsm ? SIGNAL_SRC.osmSg : (isTgis ? SIGNAL_SRC.tgis : SIGNAL_SRC.sg),
+        baseDate: isOsm ? '2027-01-01' : (isTgis ? '2026-11-10' : baseDate),
+        flags: sFl, vehicleSignalCount: sV, pedestrianSignalCount: sP,
+        features: isOsm ? [] : decodeSignalFeatures(sFl, false),
+        coordNote: isOsm ? SIGNAL_COORD_NOTE.osm : (isTgis ? SIGNAL_COORD_NOTE.tgis : SIGNAL_COORD_NOTE.std)
+      };
+      if (sO > 0) sgExtra.otherSignalCount = sO;
+      var tIdx = row[9];
+      var timeStr = (typeof tIdx === 'number' && tIdx >= 0 && times[tIdx]) ? String(times[tIdx]) : '';
+      if (timeStr) {
+        sgExtra.officialTime = timeStr;
+        var pt = parseSimpleSignalTime(timeStr);
+        if (pt) { sgExtra.greenSec = pt.greenSec; sgExtra.redSec = pt.redSec; }
+      }
+      return build(row[1], row[2], '신호등 지점', roads[row[3]] || '', row[4] || '',
+        Object.assign(sgExtra, signalSgTypeInfo(sFl, sV, sP, sO, isOsm ? 'osm' : 'std')));
     }
     for (k = 0; k < cw.length; k++) {
       var rowc = cw[k];
-      if (rowc && rowc[0] === id) return build(rowc[1], rowc[2], '횡단보도', roads[rowc[3]] || '', rowc[4] || '');
+      if (!rowc || rowc[0] !== id) continue;
+      var cOsm = String(id).indexOf('osm-') === 0;
+      var cFl = Number(rowc[5]) || 0;
+      var cKindName = rowc[6] != null ? String(rowc[6]) : '';
+      var cwExtra = {
+        source: cOsm ? SIGNAL_SRC.osmCw : SIGNAL_SRC.cw,
+        baseDate: cOsm ? '2027-01-01' : baseDate,
+        flags: cFl, features: decodeSignalFeatures(cFl, true),
+        coordNote: cOsm ? SIGNAL_COORD_NOTE.osm : SIGNAL_COORD_NOTE.std
+      };
+      if (cKindName) cwExtra.crosswalkKind = cKindName;
+      var cwW = Number(rowc[7]) || 0, cwL = Number(rowc[8]) || 0, cwLanes = Number(rowc[9]) || 0;
+      if (cwW) cwExtra.widthM = cwW;
+      if (cwL) cwExtra.lengthM = cwL;
+      if (cwLanes) cwExtra.lanes = cwLanes;
+      var cwG = Number(rowc[10]) || 0, cwR = Number(rowc[11]) || 0;
+      if (cwG) cwExtra.greenSec = cwG;
+      if (cwR) cwExtra.redSec = cwR;
+      return build(rowc[1], rowc[2], '횡단보도', roads[rowc[3]] || '', rowc[4] || '',
+        Object.assign(cwExtra, signalCwTypeInfo(cFl, cKindName, cOsm ? 'osm' : 'std')));
     }
     return null;
   }
   async function lookupSignalsForQuestion(q) {
     var ids = extractSignalIds(q);
+    var fromRecent = false;
+    /* 질문에 신호 ID가 없어도 「이 신호」·「그거 보행자야?」 같은 후속 질문이면 직전 메시지의 ID를 이어받는다. */
+    if (!ids.length && AI_SIGNAL_FOLLOWUP_RE.test(String(q || ''))) {
+      ids = recentSignalIdsForFollowUp(q);
+      if (ids.length) fromRecent = true;
+    }
     var out = [];
     for (var i = 0; i < ids.length; i++) {
       var id = ids[i];
@@ -2910,6 +3118,7 @@
         out.push(Object.assign(base, { region: info.label || '', reason: '공개 위치 데이터를 불러오지 못했어요.' }));
       }
     }
+    if (fromRecent) { for (var j = 0; j < out.length; j++) out[j].resolvedFrom = 'recent'; }
     return out;
   }
   function buildAIContext(signalLookup) {
@@ -2918,6 +3127,8 @@
     var base = {
       service: '초록불 지도 관리자 콘솔',
       mode: State.mode, role: State.role || '',
+      availableTabs: AI_TAB_LABELS.slice(),
+      tabsNote: AI_TABS_NOTE,
       summary: s,
       totals: { tickets: State.tickets.length, comments: State.comments.length, edits: State.edits.length, activeEdits: activeEdits().length, signals: activeSignals().length, deletedSignals: deletedSignals().length },
       api: aiApiSummary(),
@@ -3209,20 +3420,41 @@
     if (opts && opts.badge) { spec.badge = opts.badge; spec.badgeKind = opts.badgeKind || ''; }
     pushAIBot(spec);
   }
-  function buildSignalLocationResponse(lookups) {
+  function buildSignalLocationResponse(lookups, q) {
     var lines = [], found = 0;
+    var qs = String(q || '');
+    var typeAsk = /보행자?\s*신호|보행\s*신호등|보행등|자동차|차량\s*신호|차량\s*전용|차량등|신호\s*유형|신호\s*종류|무슨\s*신호|어떤\s*신호|보행자야/.test(qs);
+    var fromRecent = false, firstFound = null;
     lookups.forEach(function (x) {
+      if (x && x.resolvedFrom === 'recent') fromRecent = true;
       if (x && x.found) {
         found++;
+        if (!firstFound) firstFound = x;
         lines.push({ dot: 'green', text: x.id + ' · ' + x.kind + ' · ' + x.location });
+        if (x.signalTypeLabel) {
+          lines.push({ dot: 'blue', text: '신호 유형 · ' + x.signalTypeLabel + (x.pedSignalLabel ? ' · 보행신호등 ' + x.pedSignalLabel : '') + (x.isVehicleOnly ? ' · 차량 전용' : '') });
+        }
+        if (x.source) {
+          lines.push({ dot: 'blue', text: '출처 · ' + x.source + (x.baseDate ? ' · 기준일 ' + x.baseDate : '') + (x.coordNote ? ' · 좌표: ' + x.coordNote : '') });
+        }
         lines.push({ dot: 'blue', text: '공유 링크 · ' + x.shareUrl });
       } else if (x) {
         lines.push({ dot: 'amber', text: x.id + ' · 위치를 확인하지 못했어요 · ' + (x.reason || '공개 데이터 없음') });
       }
     });
-    var lead = found
-      ? ('질문에 나온 신호 ID ' + lookups.length + '개 중 ' + found + '개의 위치를 초록불 지도 공개 데이터에서 찾았어요.')
-      : '질문에 나온 신호 ID의 위치를 공개 데이터에서 찾지 못했어요.';
+    var lead;
+    if (found) {
+      if (typeAsk && firstFound) {
+        lead = firstFound.id + ' — ' + firstFound.signalTypeLabel + '.\n\n' +
+          (fromRecent ? ('직전 대화에서 언급한 신호 ID(' + firstFound.id + ')를 기준으로 초록불 지도 공개 데이터에서 확인했어요.')
+            : ('질문에 나온 신호 ID ' + lookups.length + '개 중 ' + found + '개의 정보를 초록불 지도 공개 데이터에서 확인했어요.'));
+      } else {
+        lead = (fromRecent ? '직전 대화에서 언급한 ' : '질문에 나온 ') +
+          '신호 ID ' + lookups.length + '개 중 ' + found + '개의 위치를 초록불 지도 공개 데이터에서 찾았어요.';
+      }
+    } else {
+      lead = '질문에 나온 신호 ID의 위치를 공개 데이터에서 찾지 못했어요.';
+    }
     return { lead: lead, lines: lines, locations: aiFoundLocations(lookups) };
   }
   /* ── 작업 도우미 AI · 신호 위치 미니 지도 카드 ─────────────────────────────
@@ -3389,11 +3621,23 @@
     return { card: card, inst: inst };
   }
   function answerAIFree(q, opts, lookups) {
-    if (lookups && lookups.length) { pushLocalBot(buildSignalLocationResponse(lookups), opts); return; }
+    if (lookups && lookups.length) { pushLocalBot(buildSignalLocationResponse(lookups, q), opts); return; }
     if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushLocalBot(buildSummaryResponse(), opts); return; }
     if (/이상|점검|범위|비정상/.test(q)) { pushLocalBot(buildAnomalyResponse(), opts); return; }
     if (/답변|초안|회신|문의.*답/.test(q)) { pushLocalBot(buildDraftResponse(), opts); return; }
     if (/되돌|undo|복구|취소|이력/i.test(q)) { pushLocalBot(buildUndoResponse(), opts); return; }
+    /* 신호 ID 없이 보행자/차량 유형만 물으면 — ID를 알려 주면 공개 데이터로 바로 판단한다고 안내 */
+    if (/보행자?\s*신호|보행\s*신호등|보행등|자동차|차량\s*신호|차량등|신호\s*유형|신호\s*종류|무슨\s*신호|어떤\s*신호/.test(q)) {
+      pushLocalBot({
+        lead: '어느 신호인지 알려 주시면 공개 데이터 기준 신호 유형(보행자 신호등·차량 신호등)을 바로 확인해 드릴게요.',
+        lines: [
+          { dot: 'blue', text: '신호 ID(예: sg-52113-caa378)를 함께 적거나, 방금 대화에서 신호 ID를 언급한 뒤 「이 신호는 보행자 신호등이야?」처럼 이어서 물어보세요.' },
+          { dot: 'blue', text: '신호 유형은 공개 데이터의 flags(보행신호등·차량신호등 비트)와 차량·보행 신호등 수(vehicleSignalCount·pedestrianSignalCount)로 판단해요.' }
+        ],
+        actions: [{ label: '지도 탭 열기', act: 'goto:map' }]
+      }, opts);
+      return;
+    }
     if (/신호|지도|추가|수정|마커/.test(q)) {
       pushLocalBot({
         lead: '지도·신호 탭에서 신호등을 추가·수정·삭제(소프트 삭제)하고 1탭으로 되돌릴 수 있어요.',
