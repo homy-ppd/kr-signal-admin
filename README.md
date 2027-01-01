@@ -148,6 +148,14 @@
 
 ---
 
+### 홈 화면 앱 아이콘 · PWA 메타 (다크 옵스)
+- `pages.yml` 은 `index.html`·`admin.js`·`styles.css`·`data/`·`vendor/`만 `_site/`로 복사하므로(워크플로 미수정), 아이콘·매니페스트는 `index.html` `<head>`에 **inline data URI**로 직접 넣었습니다.
+- 마스터 `app-icon.svg`(1024×1024) → `apple-touch-icon.png`(180×180) · `icon-192.png`(192×192) · `favicon.png`(64×64) · `manifest.webmanifest`(저장소 동봉 — Pages `_site/` 복사 대상은 아님).
+- 디자인: 딥 슬레이트 `#0B0F14` 배경 + 미세한 헤어라인 이너 링, 중앙 세로 신호등 실루엣(맨 아래 `#03C75A` 점등 · 위 두 칸 다크 그레이), 우하단 미니 슬레이트 배지 `>_`. 콘텐츠는 squircle 안전 여백 18% 안(신호등 196~764px · 배지 700~814px).
+- `<head>` 추가: `apple-touch-icon` 180 data URI · `icon` 64 data URI · `manifest` data URI(안에 192×192 아이콘 data URI, `short_name` `초록불 관리자`, `display` standalone, 테마/배경 `#0B0F14`) + `apple-mobile-web-app-capable`·`mobile-web-app-capable`·`apple-mobile-web-app-title="초록불 관리자"`·`apple-mobile-web-app-status-bar-style="black-translucent"`·`theme-color="#0B0F14"`.
+- **한계(정직)**: iOS 는 `data:` URI `apple-touch-icon`을 일부 버전에서 무시하거나 홈 화면 추가 시 실제 HTTPS PNG 경로를 우선할 수 있습니다. Chrome 도 `data:` 매니페스트의 설치 가능성(installability)을 보장하지 않습니다. 실기기에서 아이콘이 안 잡히면 `pages.yml` 에 세 파일 복사 한 줄을 추가해 상대 경로로 참조하는 후속 작업이 필요합니다(현재는 지시대로 `pages.yml` 미수정).
+- 미리보기: `/workspace/browser/kr-admin-app-icon-preview.png`
+
 ## 3. Supabase SQL — `supabase/admin_rls.sql` (★ 미실행 · 승인 대기)
 
 아직 Supabase에서 **실행하지 않았습니다.** 박대원 님 승인 후 SQL Editor 에서 실행해 주세요.
@@ -249,13 +257,14 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드 + AI 업그레이드·보정 삭제): **384 passed / 0 failed** (`verify_report.json`)
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
   - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내 · 라이브 배포·게이트 보안): **123 passed / 0 failed** (`users_report.json`)
-  - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0): **69 passed / 0 failed** (`live_report.json`)
+  - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0·다크 옵스 앱 아이콘/PWA 메타·manifest 파싱): **84 passed / 0 failed** (`live_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
   - `/workspace/browser/kr-admin-api-status-desktop.png` — 1280×900, 라이브 로그인 게이트(다크 옵스 콘솔)
   - `/workspace/browser/kr-admin-api-status-panel.png` — 1280×900, 로그인 후 실시간 공공 API 상태판(Worker 목업 정상 3줄 로그)
   - `/workspace/browser/kr-admin-users-preview.png` — 1280×900, 데모 미리보기 `회원` 탭 + 회원 활동 상세 서랍(수정한 신호·남긴 댓글·보낸 문의 타임라인)
+  - `/workspace/browser/kr-admin-app-icon-preview.png` — 1320×700, 다크 옵스 앱 아이콘 미리보기(마스터·홈 화면 squircle·180/192/64 실물 파일·팔레트)
 - 커버 범위
   - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성 + **AI 업그레이드 정적 점검**(`POST /api/ai/admin` · Bearer 토큰 · 배지 3종 · 정직 폴백 · 컨텍스트 6,000자 · history 12메시지 · live 전용 호출 · 쓰기 확인 모달 유지) + **보정 삭제 정적 점검**(2단계 확인 모달 · `admin_delete_calibration` RPC · SQL 미적용 안내 · signal_edits 삭제/update 없음) + **SQL3 정적**(`allow_calibration_delete.sql` idempotent · is_moderator DELETE 정책 · RPC security definer · 감사 로그 1줄 · append-only · 중립 문구) + 배포 저장소(deploy) 반영·`ENABLE_DEMO_PREVIEW=false` 유지.
   - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내) + 「오프라인 규칙 폴백」 배지** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **보정 삭제: [삭제] → 2단계 확인 모달(신호 ID·지역·기존 초록/점멸/빨강·"원본 기본값으로 돌아가며 감사 로그에 남습니다") → 취소(상태 변화 0) → 확인 후 실행 → 기록 3건 「삭제됨」 배지 + reset 감사 기록 1건 추가(총 11건, 기록 삭제 0) · 요약 카드(오늘 보정 수) 감소 · 이상값 경고 2→1 · 변경 이력 감사 로그** → **지도·신호 상세 보정 삭제(공유 보정값 박스 → 확인 모달 → 실행 시 박스 숨김·reset 1건 추가)** → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
@@ -280,5 +289,6 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 - **Realtime private 채널·realtime.messages RLS(7-b)** 도 같은 SQL에 포함되어 있어, SQL 실행 전에는 실제 Realtime 구독이 승인되지 않습니다. 위 D는 fake 클라이언트로 `private:true` 옵션·흐름만 검증한 것이므로, SQL 실행 후 실제 프로젝트에서 `실시간 연결됨`을 한 번 더 확인해야 합니다.
 - **실제 Supabase 로그인/Realtime 실연동**은 SQL 실행 전이라 실서버에서 확인하지 못했고, 위 D는 fake 클라이언트로 클라이언트 로직·권한 분기를 검증한 것입니다.
 - **카카오 실지도**는 `__KAKAO_JS_KEY__` 주입 후에만 동작(로컬·검증은 오프라인 지도 폴백). 실기기 회전/마커 확인 필요.
+- **홈 화면 아이콘 실기기 확인 필요**: iOS·Android 실기기에서 홈 화면에 추가해 아이콘·앱 이름(`초록불 관리자`)·상태바(`black-translucent`)가 적용되는지 확인하지 않았습니다(특히 `data:` URI 아이콘·매니페스트는 일부 OS 버전에서 제한될 수 있음).
 - **지도 신호 추가/수정의 DB 저장**은 신호 좌표 테이블이 아직 없어 브라우저 작업 공간(로컬)에만 저장됩니다. 서버 반영이 필요하면 별도 테이블 + SQL 패치가 다음 단계입니다.
 - 배포 완료: GitHub Pages `https://homy-ppd.github.io/kr-signal-admin/` (프로덕션 빌드 — 데모 진입 차단, 비로그인 시 로그인 게이트만 노출). 실제 Supabase 관리자 로그인·Realtime 실연동·카카오 실지도는 `supabase/admin_rls.sql` 실행 + 첫 관리자 등록 후 실기기에서 확인이 남아 있습니다.

@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="초록불 지도 관리자 콘솔 앱 아이콘">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0F151D"/>
+      <stop offset=".5" stop-color="#0B0F14"/>
+      <stop offset="1" stop-color="#090C11"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="50%" cy="20%" r="64%">
+      <stop offset="0" stop-color="#8FB8D9" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#8FB8D9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".13"/>
+      <stop offset=".5" stop-color="#FFFFFF" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity=".10"/>
+    </linearGradient>
+    <linearGradient id="house" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1A232E"/>
+      <stop offset="1" stop-color="#0F151C"/>
+    </linearGradient>
+    <radialGradient id="lampOff" cx="42%" cy="34%" r="76%">
+      <stop offset="0" stop-color="#303B48"/>
+      <stop offset="1" stop-color="#202832"/>
+    </radialGradient>
+    <radialGradient id="lampOn" cx="42%" cy="33%" r="78%">
+      <stop offset="0" stop-color="#35E98A"/>
+      <stop offset=".5" stop-color="#09D063"/>
+      <stop offset="1" stop-color="#03C75A"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#03C75A" stop-opacity=".62"/>
+      <stop offset=".5" stop-color="#03C75A" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#03C75A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#232E3B"/>
+      <stop offset="1" stop-color="#141B24"/>
+    </linearGradient>
+    <clipPath id="houseClip">
+      <rect x="350" y="196" width="288" height="568" rx="108"/>
+    </clipPath>
+  </defs>
+
+  <!-- 배경: 딥 슬레이트 다크 #0B0F14 -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#topGlow)"/>
+
+  <!-- 미세한 헤어라인 이너 링 -->
+  <rect x="64" y="64" width="896" height="896" rx="232" fill="none" stroke="url(#ring)" stroke-width="6"/>
+  <rect x="98" y="98" width="828" height="828" rx="204" fill="none" stroke="#FFFFFF" stroke-opacity=".028" stroke-width="3"/>
+
+  <!-- 세로 신호등 실루엣 -->
+  <rect x="350" y="196" width="288" height="568" rx="108" fill="url(#house)" stroke="#FFFFFF" stroke-opacity=".10" stroke-width="5"/>
+
+  <!-- 점등 초록의 내부 확산광(하우징 안으로 클립) -->
+  <g clip-path="url(#houseClip)">
+    <circle cx="494" cy="660" r="150" fill="url(#glow)" opacity=".55"/>
+  </g>
+  <!-- 아주 옅은 외부 헤일로 -->
+  <circle cx="494" cy="660" r="128" fill="url(#glow)" opacity=".22"/>
+
+  <!-- 램프 1 · 꺼짐 (다크 그레이) -->
+  <circle cx="494" cy="300" r="84" fill="#0A0E13"/>
+  <circle cx="494" cy="300" r="74" fill="url(#lampOff)" stroke="#FFFFFF" stroke-opacity=".07" stroke-width="3"/>
+
+  <!-- 램프 2 · 꺼짐 (다크 그레이) -->
+  <circle cx="494" cy="480" r="84" fill="#0A0E13"/>
+  <circle cx="494" cy="480" r="74" fill="url(#lampOff)" stroke="#FFFFFF" stroke-opacity=".07" stroke-width="3"/>
+
+  <!-- 램프 3 · 점등 (초록 #03C75A) -->
+  <circle cx="494" cy="660" r="84" fill="#0A0E13"/>
+  <circle cx="494" cy="660" r="74" fill="url(#lampOn)"/>
+  <ellipse cx="474" cy="632" rx="27" ry="15" fill="#FFFFFF" opacity=".20"/>
+
+  <!-- 우하단 미니 콘솔 배지 · >_ -->
+  <g transform="translate(700 704)">
+    <rect x="0" y="0" width="110" height="110" rx="28" fill="url(#badge)" stroke="#FFFFFF" stroke-opacity=".14" stroke-width="4"/>
+    <path d="M 27 36 L 48 53.5 L 27 71" fill="none" stroke="#E6EDF3" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 57 74 H 85" fill="none" stroke="#03C75A" stroke-width="9" stroke-linecap="round"/>
+  </g>
+</svg>

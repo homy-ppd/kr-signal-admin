@@ -1,0 +1,33 @@
+{
+  "name": "초록불 지도 관리자 콘솔",
+  "short_name": "초록불 관리자",
+  "description": "초록불 지도 운영 페이지 — 문의·제보, 댓글·신고, 최근 보정, 지도·신호, 통계·API 잠금을 실시간으로 확인하는 다크 옵스 콘솔.",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B0F14",
+  "theme_color": "#0B0F14",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "favicon.png",
+      "sizes": "64x64",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
