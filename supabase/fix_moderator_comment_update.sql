@@ -24,8 +24,8 @@
 --      - public.is_moderator() 가 true 면(moderator · admin) moderation_status · report_count
 --        변경과 숨김 행 수정을 허용하고, 보호 컬럼(comment_id · signal_id · author_id ·
 --        created_at) 변경만 계속 차단합니다.
---      - 일반 사용자는 기존 규칙 그대로: 보호 컬럼(moderation_status · report_count 결함)
---        변경 차단, old.moderation_status 가 visible 이 아니면 차단, body trim 후 2자 미만 차단.
+--      - 일반 사용자는 기존 규칙 그대로: moderation_status · report_count 변경 차단,
+--        old.moderation_status 가 visible 이 아니면 차단, body trim 후 2자 미만 차단.
 --      - is_moderator() 가 NULL 이면 coalesce 로 false 처리(일반 사용자).
 --      - security definer · set search_path = public 유지.
 --   4) 변경한 함수 정의를 PostgREST 스키마 캐시에 알립니다.
