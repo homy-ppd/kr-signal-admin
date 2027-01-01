@@ -36,9 +36,16 @@
     edits: { title: '최근 보정', panel: 'panel-edits' },
     map: { title: '지도·신호', panel: 'panel-map' },
     stats: { title: '통계·잠금', panel: 'panel-stats' },
+    users: { title: '회원 관리', panel: 'panel-users' },
     team: { title: '운영진 관리', panel: 'panel-team' },
     regions: { title: '주요 지역 관리', panel: 'panel-regions' }
   };
+  /* 회원 탭 — 최고관리자(admin) 전용. 탭이 열려 있는 동안 30초마다 자동 재조회합니다. */
+  var USERS_POLL_MS = 30000;
+  var USER_ROLE_LABEL = { admin: '최고관리자', moderator: '부관리자', user: '일반' };
+  var USER_SORT_LABEL = { recent_join: '최근 가입순', recent_signin: '최근 접속순', most_active: '활동 많은 순' };
+  var USERS_PENDING_MSG = 'admin_users.sql 적용 대기 중 — Supabase SQL Editor에서 supabase/admin_users.sql을 실행하면 회원 목록이 표시돼요. 지금은 다른 탭이 정상 동작해요.';
+  var USERS_ONLY_MSG = '최고관리자만 열람할 수 있습니다 — 회원 목록과 활동 내역은 최고관리자(admin)만 볼 수 있어요.';
   var TYPE_LABEL = { crosswalk: '횡단보도', signal: '교차로', osm: 'OSM' };
   var HIST_LABEL = { add: '추가', edit: '수정', delete: '삭제', restore: '복구', undo: '되돌리기' };
   var UNDO_KIND = { add: '추가', edit: '수정', delete: '삭제' };
@@ -83,6 +90,11 @@
     _prevSummary: null,
     promoted: false,
     team: { invites: [], moderators: [], loaded: false, loading: false, error: '', inviteError: '', busy: false },
+    users: {
+      list: [], loaded: false, loading: false, error: '', pending: false,
+      query: '', sort: 'recent_join', lastAt: 0, pollTimer: null, reloadTimer: null,
+      selectedId: null, detail: null, detailOpen: false, detailLoading: false, detailError: '', detailPending: false, detailTab: 'all', demoDetail: null
+    },
     regions: { codes: FEATURED_DEFAULT.slice(), saved: FEATURED_DEFAULT.slice(), loaded: false, loading: false, error: '', msg: '', busy: false, query: '', updatedAt: '', updatedBy: '', dirty: false },
     api: {
       running: false, gen: 0, timer: null, ticker: null, busy: false, pending: false,
@@ -319,6 +331,8 @@
     opts = opts || {};
     stopRealtime();
     stopApiMonitor();
+    stopUsersWatch();
+    closeUserDrawer(true);
     clearSessionTimer();
     State.mode = 'gate';
     State.loading = false;
@@ -552,6 +566,7 @@
     /* 운영진·주요 지역은 탭을 열 때도 읽지만, 사이드바 숫자와 실시간 반영을 위해 로그인 직후 조용히 한 번 읽습니다. */
     loadTeamData(true);
     loadRegionsData(true);
+    loadUsersData(true);
     /* 실시간 공공 API 상태 모니터 시작 — 로그인(live) 이후에만 Worker 를 조회합니다. */
     startApiMonitor();
   }
@@ -571,6 +586,8 @@
     State._prevSummary = null;
     buildDemoData();
     buildDemoTeamAndRegions();
+    buildDemoUsers();
+    stopUsersWatch();
     loadWorkspace();
     showApp();
     setRealtime('demo');
@@ -594,6 +611,7 @@
       signal_id: raw.signal_id ? String(raw.signal_id) : '',
       region: raw.region ? String(raw.region) : '',
       status: st,
+      user_id: raw.user_id ? String(raw.user_id) : '',
       created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString()
     };
   }
@@ -632,11 +650,38 @@
       warn_sec: Number(raw.warn_sec) || 0,
       red_sec: Number(raw.red_sec) || 0,
       phase: raw.phase === 'red' ? 'red' : 'green',
+      editor_id: raw.editor_id ? String(raw.editor_id) : '',
       editor_nick: raw.editor_nick ? String(raw.editor_nick) : '이웃',
       note: raw.note ? String(raw.note) : '',
       created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
       confirmCount: raw.confirmCount != null ? Number(raw.confirmCount) : null
     };
+  }
+  function normalizeUser(raw) {
+    raw = raw || {};
+    var role = String(raw.role || 'user');
+    if (role !== 'admin' && role !== 'moderator') role = 'user';
+    var email = String(raw.email || '');
+    var nick = String(raw.nickname || '').trim();
+    if (!nick) nick = email ? email.split('@')[0] : '이웃';
+    return {
+      user_id: String(raw.user_id || ''),
+      email: email,
+      nickname: nick,
+      created_at: raw.created_at ? String(raw.created_at) : '',
+      last_sign_in_at: raw.last_sign_in_at ? String(raw.last_sign_in_at) : '',
+      role: role,
+      edit_count: Math.max(0, Number(raw.edit_count) || 0),
+      comment_count: Math.max(0, Number(raw.comment_count) || 0),
+      ticket_count: Math.max(0, Number(raw.ticket_count) || 0)
+    };
+  }
+  function normalizeUserActivity(raw) {
+    raw = raw || {};
+    var edits = Array.isArray(raw.edits) ? raw.edits.map(normalizeEdit) : [];
+    var comments = Array.isArray(raw.comments) ? raw.comments.map(normalizeComment) : [];
+    var tickets = Array.isArray(raw.tickets) ? raw.tickets.map(normalizeTicket) : [];
+    return { user_id: raw.user_id ? String(raw.user_id) : '', found: raw.found !== false, edits: edits, comments: comments, tickets: tickets };
   }
 
   function buildDemoData() {
@@ -835,6 +880,10 @@
       ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: 'site_settings' }, function (payload) {
         handleRealtime('site_settings', payload);
       });
+      /* (선택) admin_users.sql 적용 후 신규 가입 실시간 알림 — user_profiles 는 최고관리자만 SELECT(RLS) */
+      ch = ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'user_profiles' }, function (payload) {
+        handleRealtime('user_profiles', payload);
+      });
       State.channel = ch;
       ch.subscribe(function (status) {
         if (State.mode !== 'live' || State.channel !== ch) return;
@@ -859,6 +908,8 @@
     var ev = (payload && (payload.eventType || payload.event_type)) || 'INSERT';
     var row = (payload && payload.new) || {};
     var old = (payload && payload.old) || {};
+    /* 회원 탭 통계·열린 상세 내역 선반영 (기존 목록 렌더 직전에 반영) */
+    applyRealtimeToUsers(table, ev, row, old);
     if (table === 'support_tickets') {
       if (ev === 'INSERT') ingestTicket(row, 'realtime');
       else if (ev === 'UPDATE') mergeTicket(row, 'realtime');
@@ -1046,6 +1097,10 @@
     /* 운영진: 대기 중인 초대 수(최고관리자·데모만) · 주요 지역: 현재 주요 지역 수 */
     setCount('navCountTeam', (State.mode === 'demo' || State.role === 'admin') ? State.team.invites.length : 0);
     setCount('navCountRegions', State.regions.codes.length);
+    /* 회원: 최고관리자·데모에서만 총 회원 수 표시 (부관리자에게는 0) */
+    var ucnt = canViewUsers() ? (State.users.list || []).length : 0;
+    setCount('navCountUsers', ucnt);
+    setCount('tabBadgeUsers', ucnt);
   }
 
   function renderSummary() {
@@ -1090,6 +1145,7 @@
     else if (State.tab === 'stats') sub = (State.index ? '시도 ' + (State.index.coverageBySido || []).length + '곳' : '커버리지 불러오는 중') + ' · 잠금 규칙 ' + s.locks + '개';
     else if (State.tab === 'team') sub = (State.mode === 'demo' || State.role === 'admin' ? '최고관리자 전용' : '읽기 전용 · 최고관리자만 변경') + ' · 대기 초대 ' + State.team.invites.length + '명 · 운영진 ' + State.team.moderators.length + '명';
     else if (State.tab === 'regions') sub = '주요 지역 ' + State.regions.codes.length + '곳' + (State.regions.dirty ? ' · 저장 전 변경 있음' : ' · 사이트 상단 칩·전국 현황에 반영');
+    else if (State.tab === 'users') sub = !canViewUsers() ? '최고관리자만 열람할 수 있습니다' : ('최고관리자 전용 · 회원 ' + State.users.list.length + '명' + (State.users.pending ? ' · admin_users.sql 적용 대기' : (State.users.lastAt ? ' · 30초 자동 갱신' : '')));
     $('secTitle').textContent = t.title;
     $('secSub').textContent = sub;
     $('simBtn').hidden = State.mode !== 'demo';
@@ -1106,6 +1162,7 @@
     else if (State.tab === 'stats') renderStats();
     else if (State.tab === 'team') renderTeam();
     else if (State.tab === 'regions') renderRegions();
+    else if (State.tab === 'users') renderUsers();
   }
 
   function switchTab(tab) {
@@ -1117,6 +1174,7 @@
     if (tab === 'map') { ensureMapInit(); }
     if (tab === 'team') loadTeamData(false);
     if (tab === 'regions') loadRegionsData(false);
+    if (tab === 'users') { loadUsersData(false); startUsersWatch(); } else { stopUsersWatch(); }
     renderAll();
     if (tab === 'map') { MapView.render(); }
   }
@@ -2882,6 +2940,443 @@
   }
 
 
+  /* ══════════════════════════ ⑧ 회원 관리 (최고관리자 전용 · 활동 내역 · 실시간) ══════════════════════════
+     · 회원 목록은 Supabase RPC admin_list_users(), 활동 상세는 admin_user_activity(p_user_id) 로 읽습니다.
+       두 함수 모두 DB 에서 is_admin() 을 검사하는 security definer RPC (supabase/admin_users.sql).
+     · 부관리자(moderator)는 현장 안내문만 보고 RPC 를 호출하지 않습니다.
+     · SQL 미실행(PGRST202 / 42883 / 404)이면 "admin_users.sql 적용 대기 중" 배너만 띄우고
+       깨지지 않습니다.
+     · 실시간: signal_edits · signal_comments · support_tickets 이벤트로 통계와 열린 상세 내역을
+       즉시 갱신하고, user_profiles INSERT(신규 가입)는 목록을 다시 읽습니다.
+       회원 탭이 열려 있는 동안 30초마다 자동 재조회합니다. */
+  function canViewUsers() { return State.mode === 'demo' || (State.mode === 'live' && State.role === 'admin'); }
+  function tsOf(iso) { var t = new Date(iso).getTime(); return isFinite(t) ? t : 0; }
+  function shortUid(uid) {
+    var s = String(uid || '');
+    if (!s) return '—';
+    if (s.indexOf('demo-') === 0) return s;
+    return s.length > 13 ? (s.slice(0, 8) + '…' + s.slice(-4)) : s;
+  }
+  function fmtDay(iso) {
+    var d = new Date(iso); if (isNaN(d.getTime())) return '—';
+    return d.getFullYear() + '.' + pad2(d.getMonth() + 1) + '.' + pad2(d.getDate());
+  }
+  function findUser(uid) {
+    var id = String(uid || '');
+    if (!id) return null;
+    for (var i = 0; i < State.users.list.length; i++) if (State.users.list[i].user_id === id) return State.users.list[i];
+    return null;
+  }
+  function isUsersPendingError(res) {
+    var err = res && res.error ? res.error : res;
+    if (!err) return false;
+    var c = String(err.code || '');
+    var m = String(err.message || '');
+    var st = Number((res && res.status) || err.status || 0);
+    if (c === 'PGRST202' || c === '42883' || c === '404' || st === 404) return true;
+    return /admin_list_users|admin_user_activity|could not find the function|function .* does not exist/i.test(m);
+  }
+
+  async function loadUsersData(silent) {
+    var U = State.users;
+    if (State.mode === 'demo') { renderUsers(); return; }
+    if (State.mode !== 'live' || !State.sb) return;
+    if (!canViewUsers()) {
+      U.list = []; U.loaded = true; U.loading = false; U.error = ''; U.pending = false;
+      if (State.tab === 'users') renderUsers();
+      renderNav();
+      return;
+    }
+    if (U.loading) return;
+    U.loading = true;
+    if (!silent && State.tab === 'users') renderUsers();
+    var res;
+    try { res = await State.sb.rpc('admin_list_users'); }
+    catch (e) { res = { error: e }; }
+    U.loading = false;
+    if (res && res.error) {
+      if (isExpiredError(res.error)) { handleSessionExpired(); return; }
+      var ec = String(res.error.code || '');
+      var em = String(res.error.message || '');
+      if (isUsersPendingError(res)) { U.pending = true; U.error = ''; U.list = []; }
+      else if (ec === '42501' || /ADMIN_ONLY/i.test(em)) { U.pending = false; U.list = []; U.error = USERS_ONLY_MSG; }
+      else { U.pending = false; U.error = '회원 목록을 불러오지 못했어요 · ' + (em || ec || '오류'); }
+      U.loaded = true;
+      if (State.tab === 'users') renderUsers();
+      renderNav();
+      return;
+    }
+    U.pending = false; U.error = '';
+    U.list = (Array.isArray(res && res.data) ? res.data : []).map(normalizeUser).filter(function (u) { return !!u.user_id; });
+    U.loaded = true; U.lastAt = Date.now();
+    if (State.tab === 'users') renderUsers();
+    renderNav();
+  }
+
+  async function loadUserActivity(uid, silent) {
+    var U = State.users;
+    if (!uid || State.mode !== 'live' || !State.sb || !canViewUsers()) return;
+    if (!silent) { U.detailLoading = true; U.detail = null; U.detailError = ''; U.detailPending = false; renderUserDrawer(); }
+    var res;
+    try { res = await State.sb.rpc('admin_user_activity', { p_user_id: uid }); }
+    catch (e) { res = { error: e }; }
+    if (State.users.selectedId !== uid) return;
+    U.detailLoading = false;
+    if (res && res.error) {
+      if (isExpiredError(res.error)) { handleSessionExpired(); return; }
+      var ec = String(res.error.code || '');
+      var em = String(res.error.message || '');
+      if (isUsersPendingError(res)) { U.detailPending = true; U.detailError = ''; }
+      else if (ec === '42501' || /ADMIN_ONLY/i.test(em)) { U.detailError = USERS_ONLY_MSG; }
+      else { U.detailError = '활동 내역을 불러오지 못했어요 · ' + (em || ec || '오류'); }
+      if (U.detailOpen) renderUserDrawer();
+      return;
+    }
+    U.detailPending = false; U.detailError = '';
+    U.detail = normalizeUserActivity(res && res.data ? res.data : null);
+    if (U.detailOpen) renderUserDrawer();
+  }
+
+  function openUserDetail(uid) {
+    var U = State.users;
+    if (!uid || !canViewUsers()) return;
+    U.selectedId = String(uid);
+    U.detailOpen = true;
+    U.detailTab = 'all';
+    U.detail = null; U.detailError = ''; U.detailPending = false; U.detailLoading = true;
+    renderUsers();
+    renderUserDrawer();
+    if (State.mode === 'demo') {
+      U.detail = demoUserActivity(uid);
+      U.detailLoading = false;
+      renderUserDrawer();
+      return;
+    }
+    loadUserActivity(String(uid), false);
+  }
+
+  function closeUserDrawer() {
+    var U = State.users;
+    U.detailOpen = false; U.selectedId = null; U.detail = null; U.detailError = ''; U.detailPending = false; U.detailLoading = false;
+    var d = $('userDrawer'); if (d) { d.classList.remove('open'); d.setAttribute('aria-hidden', 'true'); }
+    var bd = $('userDrawerBackdrop'); if (bd) bd.hidden = true;
+    document.body.classList.remove('user-drawer-open');
+    if (State.tab === 'users' && (State.mode === 'demo' || State.mode === 'live')) renderUsers();
+  }
+
+  function stopUsersWatch() {
+    var U = State.users;
+    if (U.pollTimer) { clearInterval(U.pollTimer); U.pollTimer = null; }
+    if (U.reloadTimer) { clearTimeout(U.reloadTimer); U.reloadTimer = null; }
+  }
+  function startUsersWatch() {
+    stopUsersWatch();
+    if (State.mode !== 'live' || State.tab !== 'users' || !canViewUsers()) return;
+    State.users.pollTimer = setInterval(function () {
+      if (State.mode !== 'live' || State.tab !== 'users' || !canViewUsers()) return;
+      if (document.visibilityState === 'hidden') return;
+      loadUsersData(true);
+      if (State.users.detailOpen && State.users.selectedId) loadUserActivity(State.users.selectedId, true);
+    }, USERS_POLL_MS);
+  }
+  function usersOnVisibility() {
+    if (State.mode !== 'live' || State.tab !== 'users' || !canViewUsers()) return;
+    if (document.visibilityState !== 'visible') return;
+    if (Date.now() - (State.users.lastAt || 0) >= USERS_POLL_MS) loadUsersData(true);
+    if (State.users.detailOpen && State.users.selectedId) loadUserActivity(State.users.selectedId, true);
+  }
+  function scheduleUsersReload(delay) {
+    var U = State.users;
+    if (U.reloadTimer) clearTimeout(U.reloadTimer);
+    U.reloadTimer = setTimeout(function () {
+      U.reloadTimer = null;
+      if (State.mode !== 'live' || !canViewUsers()) return;
+      loadUsersData(true);
+      if (U.detailOpen && U.selectedId) loadUserActivity(U.selectedId, true);
+    }, delay == null ? 700 : delay);
+  }
+
+  /* 실시간 이벤트 → 회원 탭 통계와 열린 상세 내역에 즉시 반영 */
+  function applyRealtimeToUsers(table, ev, row, old) {
+    if (!canViewUsers()) return;
+    var U = State.users;
+    if (table === 'user_profiles') {
+      if (ev === 'INSERT') {
+        var pn = row && row.nickname ? String(row.nickname) : '새 회원';
+        toast('실시간 수신 · 새 회원 가입 · ' + pn, 'info');
+        scheduleUsersReload(700);
+      }
+      return;
+    }
+    var uid = '', kind = '';
+    if (table === 'signal_edits' && ev === 'INSERT') {
+      uid = row && row.editor_id ? String(row.editor_id) : '';
+      kind = 'edit';
+    } else if (table === 'signal_comments' && ev === 'INSERT') {
+      uid = row && row.author_id ? String(row.author_id) : '';
+      kind = 'comment';
+    } else if (table === 'support_tickets' && ev === 'INSERT') {
+      uid = row && row.user_id ? String(row.user_id) : '';
+      kind = 'ticket';
+    } else if (table === 'support_tickets' && ev === 'UPDATE') {
+      uid = String((row && row.user_id) || (old && old.user_id) || '');
+      if (uid && U.detailOpen && U.detail && String(U.selectedId) === uid) {
+        var nt = normalizeTicket(row);
+        var tarr = U.detail.tickets || [];
+        for (var i = 0; i < tarr.length; i++) if (tarr[i].ticket_no === nt.ticket_no) { tarr[i] = nt; break; }
+        if (State.tab === 'users') renderUserDrawer();
+      }
+      return;
+    } else if (table === 'signal_comments' && ev === 'UPDATE') {
+      uid = String((row && row.author_id) || (old && old.author_id) || '');
+      if (uid && U.detailOpen && U.detail && String(U.selectedId) === uid) {
+        var nc = normalizeComment(row);
+        var carr = U.detail.comments || [];
+        for (var j = 0; j < carr.length; j++) if (String(carr[j].comment_id) === String(nc.comment_id)) { carr[j] = nc; break; }
+        if (State.tab === 'users') renderUserDrawer();
+      }
+      return;
+    } else {
+      return;
+    }
+    if (!uid) return;
+    var u = findUser(uid);
+    if (!u) { scheduleUsersReload(700); return; }
+    if (kind === 'edit') u.edit_count = Math.max(0, (u.edit_count || 0) + 1);
+    else if (kind === 'comment') u.comment_count = Math.max(0, (u.comment_count || 0) + 1);
+    else if (kind === 'ticket') u.ticket_count = Math.max(0, (u.ticket_count || 0) + 1);
+    if (U.detailOpen && U.detail && String(U.selectedId) === uid) {
+      if (kind === 'edit') {
+        var ne = normalizeEdit(row);
+        var earr = U.detail.edits || (U.detail.edits = []);
+        if (!earr.some(function (x) { return String(x.edit_id) === String(ne.edit_id); })) earr.unshift(ne);
+      } else if (kind === 'comment') {
+        var ncc = normalizeComment(row);
+        var c2 = U.detail.comments || (U.detail.comments = []);
+        if (!c2.some(function (x) { return String(x.comment_id) === String(ncc.comment_id); })) c2.unshift(ncc);
+      } else if (kind === 'ticket') {
+        var ntk = normalizeTicket(row);
+        var t2 = U.detail.tickets || (U.detail.tickets = []);
+        if (!t2.some(function (x) { return x.ticket_no === ntk.ticket_no; })) t2.unshift(ntk);
+      }
+      if (State.tab === 'users') renderUserDrawer();
+    }
+    if (State.tab === 'users') renderUsers();
+  }
+
+  function rolePill(role) {
+    var r = (role === 'admin' || role === 'moderator') ? role : 'user';
+    return el('span', { class: 'role-pill role-' + r, text: USER_ROLE_LABEL[r] || '일반' });
+  }
+
+  function visibleUsers() {
+    var U = State.users;
+    var q = String(U.query || '').trim().toLowerCase();
+    var arr = (U.list || []).filter(function (u) {
+      if (!q) return true;
+      return (String(u.email) + ' ' + String(u.nickname) + ' ' + String(u.user_id)).toLowerCase().indexOf(q) >= 0;
+    });
+    arr.sort(function (a, b) {
+      if (U.sort === 'recent_signin') {
+        var d = tsOf(b.last_sign_in_at) - tsOf(a.last_sign_in_at);
+        if (d !== 0) return d;
+        return tsOf(b.created_at) - tsOf(a.created_at);
+      }
+      if (U.sort === 'most_active') {
+        var aa = (a.edit_count || 0) + (a.comment_count || 0) + (a.ticket_count || 0);
+        var bb = (b.edit_count || 0) + (b.comment_count || 0) + (b.ticket_count || 0);
+        if (bb !== aa) return bb - aa;
+        return tsOf(b.created_at) - tsOf(a.created_at);
+      }
+      return tsOf(b.created_at) - tsOf(a.created_at);
+    });
+    return arr;
+  }
+
+  function buildUserCard(u) {
+    var uid = u.user_id;
+    var counts = el('div', { class: 'uc-counts' }, [
+      el('span', { class: 'uc-count' }, [el('span', { text: '수정' }), el('b', { class: 'mono', text: fmtNum(u.edit_count) })]),
+      el('span', { class: 'uc-count' }, [el('span', { text: '댓글' }), el('b', { class: 'mono', text: fmtNum(u.comment_count) })]),
+      el('span', { class: 'uc-count' }, [el('span', { text: '문의' }), el('b', { class: 'mono', text: fmtNum(u.ticket_count) })])
+    ]);
+    return el('button', {
+      class: 'user-card role-' + u.role + (State.users.selectedId === uid ? ' on' : ''), type: 'button',
+      dataset: { uid: uid },
+      attrs: { 'aria-label': (u.nickname || '회원') + ' · ' + (u.email || '') + ' 활동 보기' },
+      on: { click: function () { openUserDetail(uid); } }
+    }, [
+      el('span', { class: 'uc-avatar role-' + u.role, attrs: { 'aria-hidden': 'true' }, text: firstChar(u.nickname || u.email) }),
+      el('div', { class: 'uc-main' }, [
+        el('div', { class: 'uc-top' }, [
+          el('b', { class: 'uc-nick', text: u.nickname || '이웃' }),
+          rolePill(u.role),
+          el('span', { class: 'uc-email mono', text: u.email || '이메일 정보 없음' })
+        ]),
+        el('div', { class: 'uc-meta' }, [
+          el('span', { text: '가입 ' + fmtDay(u.created_at) }),
+          el('span', { text: '최근 접속 ' + (u.last_sign_in_at ? fmtRel(u.last_sign_in_at) : '기록 없음') }),
+          el('span', { class: 'mono uc-uid', text: 'UID ' + shortUid(uid) })
+        ])
+      ]),
+      counts
+    ]);
+  }
+
+  function renderUsers() {
+    var listEl = $('userList'); if (!listEl) return;
+    var can = canViewUsers();
+    var ro = $('usersReadonly');
+    if (ro) { ro.hidden = can; if (!can) ro.textContent = USERS_ONLY_MSG; }
+    var tb = $('usersToolbar'); if (tb) tb.hidden = !can;
+    var statsEl = $('userStats'); var statusEl = $('usersStatus'); var pend = $('usersPending');
+    listEl.textContent = '';
+    if (statsEl) statsEl.textContent = '';
+    if (statusEl) statusEl.textContent = '';
+    if (!can) {
+      if (pend) pend.hidden = true;
+      listEl.appendChild(el('div', { class: 'empty', text: '최고관리자만 열람할 수 있습니다.' }));
+      return;
+    }
+    var U = State.users;
+    if (pend) {
+      pend.hidden = !U.pending;
+      if (U.pending) pend.textContent = USERS_PENDING_MSG;
+    }
+    var all = U.list || [];
+    var nAdmin = 0, nMod = 0, nUser = 0, nNew = 0;
+    var now = Date.now();
+    all.forEach(function (u) {
+      if (u.role === 'admin') nAdmin++; else if (u.role === 'moderator') nMod++; else nUser++;
+      var t = tsOf(u.created_at);
+      if (t && now - t >= 0 && now - t < 86400000) nNew++;
+    });
+    if (statsEl) {
+      [['전체', all.length], ['최고관리자', nAdmin], ['부관리자', nMod], ['일반', nUser], ['24시간 내 가입', nNew]].forEach(function (it) {
+        statsEl.appendChild(el('span', { class: 'us-chip' }, [el('span', { class: 'us-chip-l', text: it[0] }), el('b', { class: 'mono', text: fmtNum(it[1]) })]));
+      });
+    }
+    if (statusEl) {
+      var bits = [];
+      if (State.mode === 'demo') bits.push('데모 미리보기 · 정적 샘플');
+      else {
+        if (U.lastAt) bits.push('마지막 갱신 ' + fmtAbs(U.lastAt));
+        bits.push('30초마다 자동 갱신');
+        if (State.rt.status === 'connected') bits.push('실시간 연결됨');
+      }
+      bits.push('정렬 ' + (USER_SORT_LABEL[U.sort] || U.sort));
+      statusEl.textContent = bits.join(' · ');
+    }
+    if (U.error) { listEl.appendChild(el('div', { class: 'empty', text: U.error })); return; }
+    if (U.pending) { listEl.appendChild(el('div', { class: 'empty', text: 'admin_users.sql 을 실행하면 여기에 가입한 회원이 이메일·닉네임과 함께 표시돼요.' })); return; }
+    if (U.loading && !all.length) { listEl.appendChild(el('div', { class: 'empty', text: '회원 목록을 불러오는 중이에요…' })); return; }
+    if (!all.length) { listEl.appendChild(el('div', { class: 'empty', text: '아직 가입한 회원이 없어요.' })); return; }
+    var items = visibleUsers();
+    if (!items.length) { listEl.appendChild(el('div', { class: 'empty', text: '검색과 일치하는 회원이 없어요. 이메일·닉네임·UID 를 바꿔 검색해 보세요.' })); return; }
+    items.forEach(function (u) { listEl.appendChild(buildUserCard(u)); });
+  }
+
+  function userTimelineItems(det) {
+    var items = [];
+    (det.edits || []).forEach(function (e) { items.push({ kind: 'edit', at: e.created_at, data: e }); });
+    (det.comments || []).forEach(function (c) { items.push({ kind: 'comment', at: c.created_at, data: c }); });
+    (det.tickets || []).forEach(function (t) { items.push({ kind: 'ticket', at: t.created_at, data: t }); });
+    items.sort(function (a, b) { return tsOf(b.at) - tsOf(a.at); });
+    return items;
+  }
+
+  function buildUserActivityItem(it) {
+    var d = it.data || {};
+    if (it.kind === 'edit') {
+      return el('div', { class: 'ud-item' }, [
+        el('div', { class: 'ud-item-top' }, [
+          el('span', { class: 'ud-kind kind-edit', text: '수정' }),
+          el('span', { class: 'ud-time', text: fmtRel(d.created_at) }),
+          d.signal_id ? el('button', { class: 'ud-sig mono', type: 'button', dataset: { sig: d.signal_id }, attrs: { title: '신호 ID 복사' }, text: d.signal_id }) : null
+        ]),
+        el('p', { class: 'ud-item-body', text: '초록 ' + d.green_sec + '초 · 점멸 ' + d.warn_sec + '초 · 빨강 ' + d.red_sec + '초' + (d.phase === 'red' ? ' · 빨강 시작' : '') }),
+        d.note ? el('p', { class: 'ud-item-note', text: d.note }) : null
+      ]);
+    }
+    if (it.kind === 'comment') {
+      var mod = MOD_LABEL[d.moderation_status] || d.moderation_status || '공개';
+      var modCls = d.moderation_status === 'hidden_pending_review' ? 'mod-pending' : (d.moderation_status === 'removed' ? 'mod-removed' : 'mod-visible');
+      return el('div', { class: 'ud-item' }, [
+        el('div', { class: 'ud-item-top' }, [
+          el('span', { class: 'ud-kind kind-comment', text: '댓글' }),
+          el('span', { class: 'mod-pill ' + modCls, text: mod }),
+          el('span', { class: 'ud-time', text: fmtRel(d.created_at) }),
+          d.signal_id ? el('button', { class: 'ud-sig mono', type: 'button', dataset: { sig: d.signal_id }, attrs: { title: '신호 ID 복사' }, text: d.signal_id }) : null
+        ]),
+        el('p', { class: 'ud-item-body', text: d.body || '' }),
+        d.report_count ? el('p', { class: 'ud-item-note', text: '신고 ' + d.report_count + '건' }) : null
+      ]);
+    }
+    return el('div', { class: 'ud-item' }, [
+      el('div', { class: 'ud-item-top' }, [
+        el('span', { class: 'ud-kind kind-ticket', text: '문의' }),
+        el('span', { class: 'ud-ticket mono', text: d.ticket_no || '' }),
+        el('span', { class: 'ud-time', text: fmtRel(d.created_at) }),
+        d.signal_id ? el('button', { class: 'ud-sig mono', type: 'button', dataset: { sig: d.signal_id }, attrs: { title: '신호 ID 복사' }, text: d.signal_id }) : null
+      ]),
+      el('p', { class: 'ud-item-body', text: (d.ticket_type ? '[' + d.ticket_type + '] ' : '') + (d.description || '') }),
+      el('p', { class: 'ud-item-note', text: '상태 ' + (STATUS_LABEL[d.status] || d.status || '—') + (d.region ? ' · ' + d.region : '') })
+    ]);
+  }
+
+  function renderUserDrawer() {
+    var d = $('userDrawer'), bd = $('userDrawerBackdrop');
+    if (!d) return;
+    var U = State.users;
+    var open = !!U.detailOpen;
+    d.classList.toggle('open', open);
+    d.setAttribute('aria-hidden', open ? 'false' : 'true');
+    if (bd) bd.hidden = !open;
+    document.body.classList.toggle('user-drawer-open', open);
+    if (!open) return;
+    var u = findUser(U.selectedId) || { user_id: U.selectedId || '', nickname: '회원', email: '', role: 'user', edit_count: 0, comment_count: 0, ticket_count: 0, created_at: '', last_sign_in_at: '' };
+    $('udName').textContent = u.nickname || '회원';
+    $('udEmail').textContent = u.email || '';
+    $('udAvatar').textContent = firstChar(u.nickname || u.email || '회');
+    var meta = $('udMeta'); meta.textContent = '';
+    meta.appendChild(rolePill(u.role));
+    meta.appendChild(el('button', {
+      class: 'ud-copy mono', type: 'button', text: 'UID ' + shortUid(u.user_id) + ' · 복사',
+      attrs: { 'aria-label': '회원 UID 복사', title: u.user_id },
+      on: { click: function () { copyText(u.user_id, '회원 UID를 복사했어요 · ' + u.user_id); } }
+    }));
+    meta.appendChild(el('span', { class: 'ud-metaitem', text: '가입 ' + fmtDay(u.created_at) }));
+    meta.appendChild(el('span', { class: 'ud-metaitem', text: '최근 접속 ' + (u.last_sign_in_at ? fmtRel(u.last_sign_in_at) : '기록 없음') }));
+    meta.appendChild(el('span', { class: 'ud-metaitem', text: '수정 ' + fmtNum(u.edit_count) + ' · 댓글 ' + fmtNum(u.comment_count) + ' · 문의 ' + fmtNum(u.ticket_count) }));
+    Array.prototype.forEach.call(document.querySelectorAll('#udTabs .ud-tab'), function (b) {
+      var on = b.getAttribute('data-ud') === U.detailTab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    var body = $('udBody'); body.textContent = '';
+    if (U.detailError) { body.appendChild(el('div', { class: 'empty sm', text: U.detailError })); return; }
+    if (U.detailPending) { body.appendChild(el('div', { class: 'empty sm', text: 'admin_users.sql 적용 대기 중 — 활동 상세 RPC(admin_user_activity)가 아직 없어요.' })); return; }
+    if (U.detailLoading && !U.detail) { body.appendChild(el('div', { class: 'empty sm', text: '활동 내역을 불러오는 중이에요…' })); return; }
+    var det = U.detail;
+    if (!det) { body.appendChild(el('div', { class: 'empty sm', text: '표시할 활동 내역이 없어요.' })); return; }
+    var items = userTimelineItems(det);
+    var shown = U.detailTab === 'all' ? items : items.filter(function (it) { return it.kind === U.detailTab; });
+    body.appendChild(el('div', { class: 'ud-sum' }, [
+      el('span', { text: '수정한 신호 ' + fmtNum((det.edits || []).length) }),
+      el('span', { text: '남긴 댓글 ' + fmtNum((det.comments || []).length) }),
+      el('span', { text: '보낸 문의 ' + fmtNum((det.tickets || []).length) }),
+      el('span', { class: 'mono', text: '최신순' })
+    ]));
+    if (!shown.length) {
+      var emptyMsg = U.detailTab === 'all' ? '이 회원이 남긴 활동이 아직 없어요.' : ('해당 활동이 없어요 · ' + ({ edit: '수정한 신호', comment: '남긴 댓글', ticket: '보낸 문의' }[U.detailTab] || ''));
+      body.appendChild(el('div', { class: 'empty sm', text: emptyMsg }));
+      return;
+    }
+    var wrap = el('div', { class: 'ud-list' });
+    shown.forEach(function (it) { wrap.appendChild(buildUserActivityItem(it)); });
+    body.appendChild(wrap);
+  }
+
   /* ══════════════════════════ ⑥ 운영진 관리 (최고관리자 전용) ══════════════════════════
      · 초대 명단(moderator_invites)은 DB RLS 로 is_admin() 만 읽기/추가/삭제할 수 있습니다.
      · 부관리자(moderator)는 이 탭에서 읽기 안내만 보고, 초대·해제 버튼은 숨깁니다.
@@ -2921,6 +3416,58 @@
     if ($('tiNote')) $('tiNote').value = '';
     if ($('regSearch')) $('regSearch').value = '';
     showTeamMsg(''); showRegionMsg('');
+  }
+
+  /* ── 회원 탭 데모 샘플 (실서버 미연결 · XSS 이스케이프 검증용 항목 포함) ── */
+  function buildDemoUsers() {
+    var now = Date.now();
+    function ago(min) { return new Date(now - min * 60000).toISOString(); }
+    function day(d) { return new Date(now - d * 86400000).toISOString(); }
+    /* 데모 활동 행에 작성자 uuid 연결 (실서버 컬럼과 동일한 이름: editor_id · author_id · user_id) */
+    var nickToUid = {
+      '송천동주민': 'demo-u-106', '전주신호러버': 'demo-u-108', '유성구러버': 'demo-u-104',
+      '동작구산책': 'demo-u-105', '테스트계정': 'demo-u-102', '밤산책': 'demo-u-109', '서울워커': 'demo-u-110'
+    };
+    State.edits.forEach(function (e) { if (!e.editor_id) e.editor_id = nickToUid[e.editor_nick] || ''; });
+    var tnoToUid = { A7K2: 'demo-u-106', B3QX: 'demo-u-104', C9MD: 'demo-u-105', D2RF: 'demo-u-101', E8TN: 'demo-u-102', F4WP: 'demo-u-106', G6HC: 'demo-u-105', H5ZJ: 'demo-u-110', J7VB: 'demo-u-103' };
+    State.tickets.forEach(function (t) { if (!t.user_id) t.user_id = tnoToUid[String(t.ticket_no || '').split('-').pop()] || ''; });
+    var raw = [
+      { user_id: 'demo-u-admin', email: 'admin@example.com', nickname: '운영자', created_at: day(21), last_sign_in_at: ago(3), role: 'admin' },
+      { user_id: 'demo-u-mod', email: 'helper@example.com', nickname: '주말도우미', created_at: day(12), last_sign_in_at: ago(140), role: 'moderator' },
+      { user_id: 'demo-u-106', email: 'songcheon@example.com', nickname: '송천동주민', created_at: day(9), last_sign_in_at: ago(22), role: 'user' },
+      { user_id: 'demo-u-104', email: 'yuseong@example.com', nickname: '유성구러버', created_at: day(6), last_sign_in_at: ago(65), role: 'user' },
+      { user_id: 'demo-u-105', email: 'dongjak@example.com', nickname: '동작구산책', created_at: day(4), last_sign_in_at: ago(260), role: 'user' },
+      { user_id: 'demo-u-108', email: 'jeonju.pen@example.com', nickname: '전주신호러버', created_at: day(3), last_sign_in_at: ago(520), role: 'user' },
+      { user_id: 'demo-u-102', email: 'test@example.com', nickname: '테스트계정', created_at: day(2), last_sign_in_at: ago(900), role: 'user' },
+      { user_id: 'demo-u-103', email: 'xss+user@example.com', nickname: '<img src=x onerror="window.__xssUser=1">', created_at: ago(180), last_sign_in_at: ago(95), role: 'user' },
+      { user_id: 'demo-u-109', email: 'nightwalk@example.com', nickname: '밤산책', created_at: ago(40), last_sign_in_at: '', role: 'user' },
+      { user_id: 'demo-u-110', email: 'seoul.worker@example.com', nickname: '서울워커', created_at: ago(18), last_sign_in_at: ago(12), role: 'user' },
+      { user_id: 'demo-u-101', email: 'jeonjudukjin@example.com', nickname: '전주덕진주민', created_at: ago(9), last_sign_in_at: ago(7), role: 'user' }
+    ];
+    State.users.list = raw.map(function (u) {
+      var uid = u.user_id;
+      return normalizeUser({
+        user_id: uid, email: u.email, nickname: u.nickname, created_at: u.created_at, last_sign_in_at: u.last_sign_in_at, role: u.role,
+        edit_count: State.edits.filter(function (e) { return e.editor_id === uid; }).length,
+        comment_count: State.comments.filter(function (c) { return c.author_id === uid; }).length,
+        ticket_count: State.tickets.filter(function (t) { return t.user_id === uid; }).length
+      });
+    });
+    State.users.loaded = true; State.users.loading = false; State.users.error = ''; State.users.pending = false;
+    State.users.lastAt = Date.now(); State.users.query = ''; State.users.sort = 'recent_join';
+    State.users.selectedId = null; State.users.detail = null; State.users.detailOpen = false;
+    State.users.detailLoading = false; State.users.detailError = ''; State.users.detailPending = false; State.users.detailTab = 'all';
+    if ($('userSearch')) $('userSearch').value = '';
+    if ($('userSort')) $('userSort').value = 'recent_join';
+  }
+  function demoUserActivity(uid) {
+    var id = String(uid || '');
+    return normalizeUserActivity({
+      user_id: id, found: true,
+      edits: State.edits.filter(function (e) { return String(e.editor_id) === id; }),
+      comments: State.comments.filter(function (c) { return String(c.author_id) === id; }),
+      tickets: State.tickets.filter(function (t) { return String(t.user_id) === id; })
+    });
   }
 
   async function loadTeamData(silent) {
@@ -3777,6 +4324,7 @@
     await loadLiveData(false);
     if (State.tab === 'team') loadTeamData(true);
     if (State.tab === 'regions') loadRegionsData(true);
+    if (State.tab === 'users') { loadUsersData(true); if (State.users.detailOpen && State.users.selectedId) loadUserActivity(State.users.selectedId, true); }
     apiRefresh(true, { silent: true });
     if (!State.loadError) toast('최신 데이터를 다시 불러왔어요', 'ok');
     if (!State.channel) subscribeRealtime();
@@ -3866,6 +4414,35 @@
     $('regSaveBtn').addEventListener('click', onRegionsSave);
     $('regResetBtn').addEventListener('click', function () { onRegionsReset(); });
 
+    /* 회원 관리 (목록 · 검색 · 정렬 · 상세 서랍) */
+    $('userSearch').addEventListener('input', function () { State.users.query = $('userSearch').value; renderUsers(); });
+    $('userSort').addEventListener('change', function () { State.users.sort = $('userSort').value; renderUsers(); });
+    $('usersRefreshBtn').addEventListener('click', function () {
+      if (State.mode === 'demo') { renderUsers(); toast('데모 화면을 새로 고쳤어요', 'info'); return; }
+      if (!canViewUsers()) { toast('최고관리자만 열람할 수 있습니다.', 'warn'); return; }
+      loadUsersData(false);
+      if (State.users.detailOpen && State.users.selectedId) loadUserActivity(State.users.selectedId, true);
+      toast('회원 목록을 다시 불러왔어요', 'ok');
+    });
+    $('userList').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-uid]') : null;
+      if (b) openUserDetail(b.getAttribute('data-uid'));
+    });
+    $('udCloseBtn').addEventListener('click', closeUserDrawer);
+    $('userDrawerBackdrop').addEventListener('click', closeUserDrawer);
+    $('udTabs').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-ud]') : null;
+      if (!b) return;
+      State.users.detailTab = b.getAttribute('data-ud') || 'all';
+      renderUserDrawer();
+    });
+    $('udBody').addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-sig]') : null;
+      if (!b) return;
+      var sig = b.getAttribute('data-sig') || '';
+      if (sig) copyText(sig, '신호 ID를 복사했어요 · ' + sig);
+    });
+
     /* AI 쓰기 확인 모달 */
     $('confirmOkBtn').addEventListener('click', onConfirmOk);
     $('confirmCancelBtn').addEventListener('click', onConfirmCancel);
@@ -3886,12 +4463,14 @@
     });
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && State.proposal) { onConfirmCancel(); return; }
+      if (e.key === 'Escape' && State.users.detailOpen) { closeUserDrawer(); return; }
       if (e.key === 'Escape' && AI.open) closeAI();
     });
     document.addEventListener('visibilitychange', function () {
       if (State.mode !== 'live') return;
       if (document.visibilityState === 'visible') checkSessionAlive();
       apiOnVisibility();
+      usersOnVisibility();
     });
     window.addEventListener('hashchange', function () {
       if (location.hash === '#demo' && DEMO_ALLOWED && State.mode === 'gate') enterDemo();

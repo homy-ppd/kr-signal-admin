@@ -3,7 +3,7 @@
 박대원 님이 들어 주신 피드백·수정사항·신고를 **바로바로(실시간)** 확인하고 처리하는 운영 콘솔입니다.
 기존 일반 사이트(`homy-ppd/kr-signal`)와는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
 
-- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` · `supabase/allow_calibration_delete.sql` 3종(★ 모두 미실행·승인 대기)
+- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` · `supabase/allow_calibration_delete.sql` · `supabase/admin_users.sql` 4종(★ 모두 미실행·승인 대기)
 - 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
 - 라이브: `https://homy-ppd.github.io/kr-signal-admin/` — GitHub Pages(`.github/workflows/pages.yml`). 배포 빌드에서 `ENABLE_DEMO_PREVIEW = false`(프로덕션)로 바꾸고 `KAKAO_JS_KEY`는 `workflow_dispatch` 입력·저장소 secret/variable 로만 주입합니다(저장소에는 자리표시자만).
 
@@ -218,17 +218,44 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 
 ---
 
+## 3-3. 회원 관리 · 활동 내역 · 실시간 — `supabase/admin_users.sql` (★ 미실행 · 승인 대기)
+
+실행 순서: `… → admin_rls.sql → admin_team_and_regions.sql → ★ admin_users.sql` (여러 번 실행해도 안전·idempotent).
+`realtime.messages` 의 `alter table` 은 이 파일에도 넣지 않습니다(Supabase 소유 — 다시 실행하면 `must be owner` 오류).
+
+### ① `회원` 탭 — 가입한 회원 목록 (최고관리자 `admin` 전용)
+
+| 구분 | 내용 |
+|---|---|
+| 목록 (`admin_list_users()`) | `auth.users` + `signal_moderators` + 활동 건수 → **닉네임(이름) · 이메일 · 권한 배지(`최고관리자`/`부관리자`/`일반`) · 가입일 · 최근 접속 · `수정 N / 댓글 N / 문의 N`** · 최신 가입순 최대 500명 |
+| 활동 매칭 컬럼 | `signal_edits.editor_id`(수정) · `signal_comments.author_id`(댓글) · `support_tickets.user_id`(문의, 비로그인 null 은 어느 회원에도 안 붙음) |
+| 검색 · 정렬 | 검색창(이메일·닉네임·UID 부분일치) · 정렬(최근 가입순 / 최근 접속순 / 활동 많은 순) |
+| 회원 클릭 → 상세 서랍 | `admin_user_activity(p_user_id)` → **수정한 신호 / 남긴 댓글 / 보낸 문의** 타임라인(최신순 · 종류별 탭 · 각 최대 50건). **신호 ID 클릭 = 복사 + 토스트**. 데스크톱은 우측 서랍, 모바일은 하단 시트 · `Esc`/배경/× 로 닫기 |
+| 권한 차단 | 부관리자(`moderator`)에게는 **"최고관리자만 열람할 수 있습니다"** 안내만 보여 주고 RPC 를 호출하지 않음(DB 에서도 두 RPC 모두 첫 줄 `is_admin()` 검사 → `ADMIN_ONLY` 42501) |
+| SQL 미실행(`PGRST202`/42883/404) | 깨지지 않고 **"admin_users.sql 적용 대기 중"** 배너 표시 · 다른 탭은 정상 |
+
+### ② 실시간 — 회원 통계 · 열린 상세 즉시 갱신 + 30초 자동 재조회
+
+- 이미 구독 중인 private 채널(`kr-signal-admin-live`)의 `signal_edits` · `signal_comments` · `support_tickets` 이벤트가 오면 **목록의 활동 건수와 열려 있는 상세 내역이 즉시 갱신**됩니다(`applyRealtimeToUsers`).
+- (선택) `public.user_profiles` — `auth.users` INSERT 트리거가 `user_id · nickname · created_at` 만 기록(이메일 미저장 · 최고관리자만 SELECT · `supabase_realtime` 에 idempotent 추가). 콘솔은 `user_profiles` INSERT 를 받으면 "새 회원 가입" 토스트 + 목록 자동 재조회.
+  - `auth.users` 는 Supabase Auth 소유라 SQL Editor 역할에 소유권이 없으면 트리거 부착을 **조용히 건너뜁니다**(notice 만 출력 · 회원가입 무영향 · 트리거 함수는 예외를 모두 삼킴). 이 경우에도 신규 가입은 30초 자동 갱신·수동 새로고침으로 보입니다.
+- **회원 탭이 열려 있는 동안 30초마다 자동 재조회**(`USERS_POLL_MS = 30000`, 탭을 숨기면 건너뛰고 복귀 시 30초 경과면 즉시 재조회) · 탭을 벗어나면 타이머 해제 · 수동 `↻ 새로고침` 버튼.
+
+---
+
 ## 4. 검증 결과 (Playwright · Chromium headless)
 
 - 스크립트
   - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드 + AI 업그레이드·보정 삭제): **384 passed / 0 failed** (`verify_report.json`)
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
+  - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내): **111 passed / 0 failed** (`users_report.json`)
   - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0): **69 passed / 0 failed** (`live_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
   - `/workspace/browser/kr-admin-api-status-desktop.png` — 1280×900, 라이브 로그인 게이트(다크 옵스 콘솔)
   - `/workspace/browser/kr-admin-api-status-panel.png` — 1280×900, 로그인 후 실시간 공공 API 상태판(Worker 목업 정상 3줄 로그)
+  - `/workspace/browser/kr-admin-users-preview.png` — 1280×900, 데모 미리보기 `회원` 탭 + 회원 활동 상세 서랍(수정한 신호·남긴 댓글·보낸 문의 타임라인)
 - 커버 범위
   - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성 + **AI 업그레이드 정적 점검**(`POST /api/ai/admin` · Bearer 토큰 · 배지 3종 · 정직 폴백 · 컨텍스트 6,000자 · history 12메시지 · live 전용 호출 · 쓰기 확인 모달 유지) + **보정 삭제 정적 점검**(2단계 확인 모달 · `admin_delete_calibration` RPC · SQL 미적용 안내 · signal_edits 삭제/update 없음) + **SQL3 정적**(`allow_calibration_delete.sql` idempotent · is_moderator DELETE 정책 · RPC security definer · 감사 로그 1줄 · append-only · 중립 문구) + 배포 저장소(deploy) 반영·`ENABLE_DEMO_PREVIEW=false` 유지.
   - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내) + 「오프라인 규칙 폴백」 배지** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **보정 삭제: [삭제] → 2단계 확인 모달(신호 ID·지역·기존 초록/점멸/빨강·"원본 기본값으로 돌아가며 감사 로그에 남습니다") → 취소(상태 변화 0) → 확인 후 실행 → 기록 3건 「삭제됨」 배지 + reset 감사 기록 1건 추가(총 11건, 기록 삭제 0) · 요약 카드(오늘 보정 수) 감소 · 이상값 경고 2→1 · 변경 이력 감사 로그** → **지도·신호 상세 보정 삭제(공유 보정값 박스 → 확인 모달 → 실행 시 박스 숨김·reset 1건 추가)** → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
@@ -241,9 +268,11 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - **E**: `ENABLE_DEMO_PREVIEW=false` 빌드에서 데모 버튼 숨김·`#demo` 차단.
   - **E2**: `ENABLE_DEMO_PREVIEW=true` 그대로인 빌드를 로컬 아닌 호스트(`admin.example.test`)로 열었을 때 `DEMO_ALLOWED=false`·버튼 숨김·`#demo` 차단(프로덕션 호스트 가드).
   - **F**: 최종 스크린샷 2장 + 해당 화면 콘솔 에러 0.
+  - **G 회원 탭 (verify_users.py · 111 passed)**: 정적 — `admin_users.sql` pglast 문법 0건 · 두 RPC security definer + 첫 줄 `is_admin()`/`ADMIN_ONLY(42501)` · anon 권한 회수 · `realtime.messages` alter 없음 · `user_profiles` 이메일 미저장/RLS/트리거 예외 삼킴 · 비교 연산자 `<`/`>` 미사용 · `ENABLE_DEMO_PREVIEW=false` 유지 · 에코시티 0건. 데모(배포 폴더 임시 복사본에서만 플래그 on) — 회원 11명 카드(닉네임·이메일·권한 배지·가입일·최근 접속·수정/댓글/문의) · 검색(이메일/닉네임/UID/빈 결과) · 정렬 3종 · 상세 서랍(수정2/댓글1/문의2 · 종류별 탭 · 최신순 · 신호 ID 복사 토스트) · 닫기(×/Esc/배경) · XSS 미실행 · 데스크톱/모바일 오버플로 0 · 모바일 하단 시트. 실서버(fake) — `admin_list_users`/`admin_user_activity(p_user_id)` 호출 · Realtime `signal_edits` INSERT 로 열린 상세 즉시 추가·수정 1→2 · `signal_comments` INSERT · `support_tickets` UPDATE 상태 "완료" 반영 · `user_profiles` INSERT → 새 회원 토스트 + 목록 5→6 · 수동 새로고침 · 30초 타이머 등록/해제/복귀 재조회. 가드 — 부관리자 차단 안내+ RPC 0회, SQL 미실행(PGRST202) 목록·상세 배너, 오류 안내.
 
 ### 아직 확인/진행하지 않은 것
 - **SQL 미실행**: `supabase/admin_rls.sql` 실행과 박대원 님 계정 첫 관리자 등록은 승인 후 진행.
+- **`supabase/admin_users.sql` 도 미실행**: `admin_list_users()`·`admin_user_activity()`·`user_profiles` 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 `회원` 탭에 "admin_users.sql 적용 대기 중" 배너가 뜨고 다른 탭은 정상 동작합니다. 실행 후 실제 프로젝트에서 ① 가입 회원 목록에 이메일·닉네임·활동 건수가 맞게 나오는지 ② 회원 상세(수정·댓글·문의)와 실시간 갱신 ③ `auth.users` 트리거 부착 여부(권한 없으면 notice 후 건너뜀 — 신규 가입은 30초 자동 갱신으로 보임)를 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름만 검증).
 - **`supabase/allow_calibration_delete.sql`도 미실행**: 보정 삭제 DELETE 정책·`admin_delete_calibration` RPC 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 관리자 콘솔이 "보정 삭제 SQL 적용 후 사용할 수 있어요" 라고 안내합니다.
 - **Worker AI 배포 전**: `wrangler.toml [ai] binding = "AI"` + `POST /api/ai/admin` 은 아직 Cloudflare 에 배포하지 않았습니다. 배포 전에는 live 자유 질문도 "Workers AI 연결 대기 중 · 임시 규칙 응답" 배지와 함께 로컬 규칙으로 폴백합니다.
 - **관리자 콘솔 새 빌드(AI 업그레이드·보정 삭제)는 아직 라이브에 배포하지 않았습니다** — 로컬 커밋·승인 후 배포 예정.
