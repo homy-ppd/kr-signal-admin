@@ -248,7 +248,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 - 스크립트
   - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드 + AI 업그레이드·보정 삭제): **384 passed / 0 failed** (`verify_report.json`)
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
-  - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내): **111 passed / 0 failed** (`users_report.json`)
+  - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내 · 라이브 배포·게이트 보안): **123 passed / 0 failed** (`users_report.json`)
   - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0): **69 passed / 0 failed** (`live_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
@@ -268,7 +268,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - **E**: `ENABLE_DEMO_PREVIEW=false` 빌드에서 데모 버튼 숨김·`#demo` 차단.
   - **E2**: `ENABLE_DEMO_PREVIEW=true` 그대로인 빌드를 로컬 아닌 호스트(`admin.example.test`)로 열었을 때 `DEMO_ALLOWED=false`·버튼 숨김·`#demo` 차단(프로덕션 호스트 가드).
   - **F**: 최종 스크린샷 2장 + 해당 화면 콘솔 에러 0.
-  - **G 회원 탭 (verify_users.py · 111 passed)**: 정적 — `admin_users.sql` pglast 문법 0건 · 두 RPC security definer + 첫 줄 `is_admin()`/`ADMIN_ONLY(42501)` · anon 권한 회수 · `realtime.messages` alter 없음 · `user_profiles` 이메일 미저장/RLS/트리거 예외 삼킴 · 비교 연산자 `<`/`>` 미사용 · `ENABLE_DEMO_PREVIEW=false` 유지 · 에코시티 0건. 데모(배포 폴더 임시 복사본에서만 플래그 on) — 회원 11명 카드(닉네임·이메일·권한 배지·가입일·최근 접속·수정/댓글/문의) · 검색(이메일/닉네임/UID/빈 결과) · 정렬 3종 · 상세 서랍(수정2/댓글1/문의2 · 종류별 탭 · 최신순 · 신호 ID 복사 토스트) · 닫기(×/Esc/배경) · XSS 미실행 · 데스크톱/모바일 오버플로 0 · 모바일 하단 시트. 실서버(fake) — `admin_list_users`/`admin_user_activity(p_user_id)` 호출 · Realtime `signal_edits` INSERT 로 열린 상세 즉시 추가·수정 1→2 · `signal_comments` INSERT · `support_tickets` UPDATE 상태 "완료" 반영 · `user_profiles` INSERT → 새 회원 토스트 + 목록 5→6 · 수동 새로고침 · 30초 타이머 등록/해제/복귀 재조회. 가드 — 부관리자 차단 안내+ RPC 0회, SQL 미실행(PGRST202) 목록·상세 배너, 오류 안내.
+  - **G 회원 탭 (verify_users.py · 123 passed)**: 정적 — `admin_users.sql` pglast 문법 0건 · 두 RPC security definer + 첫 줄 `is_admin()`/`ADMIN_ONLY(42501)` · anon 권한 회수 · `realtime.messages` alter 없음 · `user_profiles` 이메일 미저장/RLS/트리거 예외 삼킴 · 비교 연산자 `<`/`>` 미사용 · `ENABLE_DEMO_PREVIEW=false` 유지 · 에코시티 0건. 데모(배포 폴더 임시 복사본에서만 플래그 on) — 회원 11명 카드(닉네임·이메일·권한 배지·가입일·최근 접속·수정/댓글/문의) · 검색(이메일/닉네임/UID/빈 결과) · 정렬 3종 · 상세 서랍(수정2/댓글1/문의2 · 종류별 탭 · 최신순 · 신호 ID 복사 토스트) · 닫기(×/Esc/배경) · XSS 미실행 · 데스크톱/모바일 오버플로 0 · 모바일 하단 시트. 실서버(fake) — `admin_list_users`/`admin_user_activity(p_user_id)` 호출 · Realtime `signal_edits` INSERT 로 열린 상세 즉시 추가·수정 1→2 · `signal_comments` INSERT · `support_tickets` UPDATE 상태 "완료" 반영 · `user_profiles` INSERT → 새 회원 토스트 + 목록 5→6 · 수동 새로고침 · 30초 타이머 등록/해제/복귀 재조회. 가드 — 부관리자 차단 안내+ RPC 0회, SQL 미실행(PGRST202) 목록·상세 배너, 오류 안내.
 
 ### 아직 확인/진행하지 않은 것
 - **SQL 미실행**: `supabase/admin_rls.sql` 실행과 박대원 님 계정 첫 관리자 등록은 승인 후 진행.
