@@ -83,7 +83,7 @@
     selectedTicketNo: null,
     signals: [], selectedSignalId: null, formMode: 'edit',
     undoStack: [], history: [], historyOpen: false, proposal: null,
-    pickPreview: null,
+    pickPreview: null, mapFocus: null,
     simSeq: 0,
     loginFails: 0, loginLockUntil: 0, sessionTimer: null,
     rt: { status: 'off', everConnected: false },
@@ -1836,6 +1836,7 @@
     if (State.mode === 'gate') return;
     State.formMode = 'add';
     State.pickPreview = null;
+    State.mapFocus = null;
     var c = MapView.center;
     $('sigFormTitle').textContent = '신호등 추가';
     $('sigFormId').textContent = '새 신호 · 자동 ID';
@@ -2118,6 +2119,7 @@
       return;
     }
     State.selectedSignalId = id;
+    State.mapFocus = null;
     if (State.formMode === 'add' && !opts.keepAdd) {
       State.formMode = 'edit'; State.pickPreview = null;
       $('mapPickHint').hidden = true; MapView.picking = false;
@@ -2134,6 +2136,83 @@
     MapView.ensureVisible(s.lat, s.lng);
     MapView.setCenter(s.lat, s.lng);
   }
+  /* 작업 공간에 없는 신호라도 콘솔 지도에 임시 포커스 핀 + 위치 카드로 보여 준다. */
+  function focusSignalLookupOnConsoleMap(x) {
+    if (!x || State.mode === 'gate') return;
+    if (!aiValidCoords(x)) { toast('좌표가 없어 지도에서 위치를 표시할 수 없어요.', 'warn'); return; }
+    var id = String(x.id || '');
+    var la = Number(x.lat), ln = Number(x.lng);
+    var active = activeSignalById(id);
+    switchTab('map');
+    ensureMapInit();
+    /* 작업 공간에 이미 있는 신호는 그 신호의 저장 좌표(마커 위치)로, 없으면 lookup 좌표로 맞춘다. */
+    var tLat = active ? Number(active.lat) : la;
+    var tLng = active ? Number(active.lng) : ln;
+    MapView.center = { lat: tLat, lng: tLng };
+    if (MapView.mode === 'kakao' && MapView.kakao && MapView.kMap) {
+      try { MapView.kMap.setLevel(3); MapView.kMap.setCenter(new MapView.kakao.LatLng(tLat, tLng)); } catch (e) {}
+    } else {
+      /* 오프라인 지도: 가장 가까운 단계(카카오 level 3 상당)로 맞춘다. */
+      MapView.zoomIdx = MapView.spans.length - 1;
+      MapView.render();
+    }
+    if (active) {
+      State.mapFocus = null;
+      State.selectedSignalId = active.id;
+      State.formMode = 'edit'; State.pickPreview = null;
+      fillSignalForm(active);
+      MapView.render();
+      renderMapPanel();
+      toast('지도에서 ' + id + ' 위치로 이동했어요', 'info');
+    } else {
+      State.mapFocus = {
+        id: id, lat: la, lng: ln, kind: String(x.kind || ''), region: String(x.region || ''),
+        road: String(x.road || ''), jibun: String(x.jibun || ''), location: String(x.location || ''),
+        shareUrl: aiShareLink(x)
+      };
+      State.selectedSignalId = null;
+      State.formMode = 'edit'; State.pickPreview = null;
+      resetFormEmpty();
+      showFormMsg('AI 위치 미리보기 중이에요. 이 신호는 아직 작업 공간에 없어 지도에 임시 핀으로 표시했어요.');
+      MapView.render();
+      renderMapPanel();
+      toast('콘솔 지도에서 ' + id + ' 위치를 임시 핀으로 표시했어요', 'info');
+    }
+    var narrow = window.innerWidth < 1220;
+    maybeCloseAINarrow();
+    if (narrow) {
+      try {
+        var mc = document.querySelector('#panel-map .map-card');
+        if (mc && mc.getBoundingClientRect) window.scrollTo(0, Math.max(0, mc.getBoundingClientRect().top + window.scrollY - 110));
+        else window.scrollTo(0, 0);
+      } catch (e) {}
+    }
+  }
+  function onMapFocusClose() {
+    State.mapFocus = null;
+    var s = activeSignals()[0] || null;
+    if (s) { State.selectedSignalId = s.id; fillSignalForm(s); } else { State.selectedSignalId = null; resetFormEmpty(); }
+    renderMapPanel();
+    MapView.render();
+  }
+  function renderMapFocusCard() {
+    var box = $('mapFocusCard'); if (!box) return;
+    var f = State.mapFocus;
+    if (!f) { box.hidden = true; return; }
+    box.hidden = false;
+    var idEl = $('mapFocusId'); if (idEl) idEl.textContent = f.id;
+    var meta = $('mapFocusMeta');
+    if (meta) {
+      var parts = [];
+      if (f.kind) parts.push(f.kind);
+      if (f.region) parts.push(f.region);
+      if (f.jibun) parts.push(f.jibun + ' 부근');
+      if (f.road) parts.push('도로명 ' + f.road);
+      parts.push('위도 ' + aiFmtCoord(f.lat) + ' · 경도 ' + aiFmtCoord(f.lng));
+      meta.textContent = parts.join(' · ');
+    }
+    var a = $('mapFocusShare'); if (a) a.href = aiShareLink(f);
+  }
   function jumpToSignal(id, ticketNo) {
     var s = activeSignalById(id);
     if (!s) {
@@ -2144,7 +2223,7 @@
     State.tab = 'map'; State.unseen.tickets = 0;
     ensureMapInit();
     State.formMode = 'edit'; State.pickPreview = null;
-    State.selectedSignalId = id; fillSignalForm(s);
+    State.selectedSignalId = id; State.mapFocus = null; fillSignalForm(s);
     renderAll();
     focusMapOn(s);
     MapView.render();
@@ -2156,6 +2235,7 @@
     var mp = $('panel-map'); if (!mp || !mp.querySelector) return;
     updateUndoUI();
     renderHistory();
+    renderMapFocusCard();
     var actives = activeSignals();
     var deleted = deletedSignals();
     // 신호 목록 (활성만 — 소프트 삭제된 신호는 deletedAt 을 찍고 숨김)
@@ -2232,28 +2312,28 @@
   }
 
   /* ── 지도 뷰 (카카오맵 or 오프라인 폴백) ── */
-  function ensureMapInit() {
-    if (MapView.inited) return;
-    var container = $('adminMap'); if (!container) return;
-    MapView.container = container;
+  var KakaoSdk = { state: 'idle', callbacks: [] };
+  function kakaoSdkReady() {
+    return !!(window.kakao && window.kakao.maps && window.kakao.maps.Map && window.kakao.maps.LatLng);
+  }
+  function kakaoSdkFlush(ok) {
+    KakaoSdk.state = 'done';
+    var cbs = KakaoSdk.callbacks.slice(); KakaoSdk.callbacks = [];
+    cbs.forEach(function (f) { try { f(ok); } catch (e) {} });
+  }
+  /* 카카오맵 JS SDK 를 세션당 한 번만 불러온다(관리자 지도·AI 미니 지도 공용).
+     키 없음 · 오프라인 · 차단 · 오류면 cb(false) — 호출부는 오프라인 폴백을 유지한다. */
+  function ensureKakaoSdk(cb) {
+    if (kakaoSdkReady()) { if (cb) cb(true); return; }
+    if (KakaoSdk.state === 'done') { if (cb) cb(false); return; }
+    if (KakaoSdk.state === 'loading') { if (cb) KakaoSdk.callbacks.push(cb); return; }
     var key = metaContent('kakao-js-key');
     var validKey = !!(key && key.indexOf('__') < 0 && key.length >= 20);
-    if (validKey) {
-      if (window.kakao && window.kakao.maps && window.kakao.maps.Map) { MapView.inited = true; initKakaoMap(); return; }
-      MapView.inited = true;
-      initOfflineMap();
-      loadKakaoSdk(key, function (ok) {
-        if (!ok || State.mode === 'gate') return;
-        try { destroyOfflineMap(); initKakaoMap(); MapView.render(); renderMapPanel(); } catch (e) {}
-      });
-      return;
-    }
-    MapView.inited = true;
-    initOfflineMap();
-  }
-  function loadKakaoSdk(key, cb) {
-    var done = false;
-    function finish(ok) { if (done) return; done = true; cb(ok); }
+    if (!validKey) { if (cb) cb(false); return; }
+    KakaoSdk.state = 'loading';
+    if (cb) KakaoSdk.callbacks.push(cb);
+    var finished = false;
+    function finish(ok) { if (finished) return; finished = true; kakaoSdkFlush(!!ok && kakaoSdkReady()); }
     try {
       var s = document.createElement('script');
       s.src = 'https://dapi.kakao.com/v2/maps/sdk.js?appkey=' + encodeURIComponent(key) + '&autoload=false';
@@ -2266,9 +2346,29 @@
       };
       s.onerror = function () { finish(false); };
       document.head.appendChild(s);
-      setTimeout(function () { finish(false); }, 6000);
+      setTimeout(function () { finish(kakaoSdkReady()); }, 6000);
     } catch (e) { finish(false); }
   }
+  function ensureMapInit() {
+    if (MapView.inited) return;
+    var container = $('adminMap'); if (!container) return;
+    MapView.container = container;
+    var key = metaContent('kakao-js-key');
+    var validKey = !!(key && key.indexOf('__') < 0 && key.length >= 20);
+    if (validKey) {
+      if (kakaoSdkReady()) { MapView.inited = true; initKakaoMap(); return; }
+      MapView.inited = true;
+      initOfflineMap();
+      loadKakaoSdk(key, function (ok) {
+        if (!ok || State.mode === 'gate') return;
+        try { destroyOfflineMap(); initKakaoMap(); MapView.render(); renderMapPanel(); } catch (e) {}
+      });
+      return;
+    }
+    MapView.inited = true;
+    initOfflineMap();
+  }
+  function loadKakaoSdk(key, cb) { ensureKakaoSdk(cb); }
   function initOfflineMap() {
     MapView.mode = 'offline';
     var c = MapView.container; if (!c) return;
@@ -2353,6 +2453,20 @@
       if (x < -8 || x > 108 || y < -8 || y > 108) return;
       layer.appendChild(buildMarkerNode(s, State.selectedSignalId === s.id, 'left:' + x.toFixed(2) + '%;top:' + y.toFixed(2) + '%'));
     });
+    if (State.mapFocus) {
+      var f = State.mapFocus;
+      var fx = 50 + (f.lng - c.lng) / span.lng * 100;
+      var fy = 50 - (f.lat - c.lat) / span.lat * 100;
+      if (fx >= -8 && fx <= 108 && fy >= -8 && fy <= 108) {
+        layer.appendChild(el('div', {
+          class: 'omap-marker focus temp', style: 'left:' + fx.toFixed(2) + '%;top:' + fy.toFixed(2) + '%',
+          dataset: { focus: f.id }, attrs: { 'aria-label': f.id + ' AI 위치 포커스' }
+        }, [
+          el('span', { class: 'omap-pin' }, [el('i')]),
+          el('span', { class: 'omap-label', text: f.id })
+        ]));
+      }
+    }
     if (State.formMode === 'add' && State.pickPreview) {
       var p = State.pickPreview;
       var px = 50 + (p.lng - c.lng) / span.lng * 100;
@@ -2379,6 +2493,19 @@
         MapView.kOverlays.push(ov);
       } catch (e) {}
     });
+    if (State.mapFocus) {
+      var f = State.mapFocus;
+      var fnode = el('div', { class: 'omap-marker focus temp', style: 'position:static;transform:none' }, [
+        el('span', { class: 'omap-pin' }, [el('i')]),
+        el('span', { class: 'omap-label', text: f.id })
+      ]);
+      try {
+        MapView.kOverlays.push(new km.CustomOverlay({
+          map: kMap, position: new km.LatLng(f.lat, f.lng), content: fnode,
+          xAnchor: 0.5, yAnchor: 1, clickable: false, zIndex: 12
+        }));
+      } catch (e) {}
+    }
     if (State.formMode === 'add' && State.pickPreview) {
       var p = State.pickPreview;
       var node2 = el('div', { class: 'omap-marker temp', style: 'position:static;transform:none' }, [el('span', { class: 'omap-pin' }, [el('i')])]);
@@ -2506,6 +2633,20 @@
           var cend = str.indexOf('`', i + 1);
           if (cend > i + 1) { flush(); target.appendChild(el('code', { text: str.slice(i + 1, cend) })); i = cend + 1; continue; }
         }
+        /* https:// URL 은 새 탭 안전 링크로 바꾼다. javascript: 등 다른 스킴·HTML 태그는 글자 그대로 둔다. */
+        if (str.substr(i, 8) === 'https://') {
+          var um = str.slice(i).match(/^https:\/\/[^\s<>"'`)\]]+/);
+          if (um) {
+            var url = um[0];
+            while (/[.,;:]$/.test(url)) url = url.slice(0, -1);
+            if (url.length > 8) {
+              flush();
+              target.appendChild(el('a', { class: 'ai-link', text: url, attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' } }));
+              i += url.length;
+              continue;
+            }
+          }
+        }
         buf += str.charAt(i); i++;
       }
       flush();
@@ -2542,12 +2683,13 @@
     wrap.appendChild(bubble);
     wrap.appendChild(el('span', { class: 'ai-time', text: fmtClock() }));
     box.appendChild(wrap);
-    while (box.children.length > 40) box.removeChild(box.firstChild);
+    while (box.children.length > 40) { aiMiniMapCleanupNode(box.firstChild); box.removeChild(box.firstChild); }
     box.scrollTop = box.scrollHeight;
   }
   function pushAIBot(spec) {
     spec = spec || {};
     var bubble = el('div', { class: 'ai-bubble' + (spec.badge === null ? '' : ' has-badge') });
+    var locInsts = [];
     /* 답변 배지: Workers AI(진짜 AI) vs 오프라인 규칙 폴백(로컬 규칙) vs 연결 대기 안내 */
     var badgeText = spec.badge === undefined ? AI_BADGE_LOCAL : spec.badge;
     if (badgeText) bubble.appendChild(el('span', { class: 'ai-badge' + (spec.badgeKind ? ' ' + spec.badgeKind : ''), text: badgeText }));
@@ -2555,6 +2697,17 @@
       var leadWrap = el('div', { class: 'ai-lead ai-md' });
       leadWrap.appendChild(renderAIMarkdown(spec.lead));
       bubble.appendChild(leadWrap);
+    }
+    /* 답변 텍스트 바로 아래에 신호 위치 미니 지도 카드(최대 3장) */
+    if (spec.locations && spec.locations.length) {
+      var locWrap = el('div', { class: 'ai-locs' });
+      spec.locations.slice(0, AI_MAP_CARDS_MAX).forEach(function (x) {
+        if (!aiValidCoords(x)) return;
+        var built = buildAILocationCard(x);
+        locWrap.appendChild(built.card);
+        locInsts.push(built.inst);
+      });
+      if (locWrap.children.length) bubble.appendChild(locWrap);
     }
     if (spec.lines && spec.lines.length) {
       var lines = el('div', { class: 'ai-lines' });
@@ -2575,6 +2728,7 @@
       bubble.appendChild(acts);
     }
     addAIMessage('bot', bubble);
+    locInsts.forEach(function (inst) { aiMiniMapActivate(inst); });
   }
   function buildAIGreeting() {
     return {
@@ -2846,7 +3000,7 @@
     if (res.ok) {
       AI.lastMode = 'ai';
       rememberAIHistory(q, res.answer);
-      pushAIBot({ lead: res.answer, badge: AI_BADGE, badgeKind: 'lg-ai' });
+      pushAIBot({ lead: res.answer, badge: AI_BADGE, badgeKind: 'lg-ai', locations: aiFoundLocations(lookups) });
       return;
     }
     AI.lastMode = 'fallback';
@@ -3064,7 +3218,170 @@
     var lead = found
       ? ('질문에 나온 신호 ID ' + lookups.length + '개 중 ' + found + '개의 위치를 초록불 지도 공개 데이터에서 찾았어요.')
       : '질문에 나온 신호 ID의 위치를 공개 데이터에서 찾지 못했어요.';
-    return { lead: lead, lines: lines };
+    return { lead: lead, lines: lines, locations: aiFoundLocations(lookups) };
+  }
+  /* ── 작업 도우미 AI · 신호 위치 미니 지도 카드 ─────────────────────────────
+     · 질문에 나온 신호 ID 의 lookup 이 found=true 이고 lat/lng 가 유효하면
+       답변 텍스트(.ai-lead.ai-md) 바로 아래에 위치 카드를 최대 3장 그린다.
+       Workers AI 답변과 로컬 규칙 폴백 답변 모두 pushAIBot(spec.locations) 로 같은 카드를 쓴다.
+     · 카카오맵 SDK 가 준비되면 168px 미니 지도(level 4)와 핀을 붙이고,
+       키 없음·오프라인·차단·오류면 좌표 미리보기(오프라인 그리드)로 조용히 폴백한다.
+     · 살아 있는 카카오 미니 지도는 최대 AI_MINI_MAP_MAX(3)개만 유지하고 오래된 것은
+       접어서 [지도 다시 보기] 버튼으로 바꾼다(지도 인스턴스 누수 방지).
+     · 카드의 [콘솔 지도에서 보기]는 지도·신호 탭으로 이동해 (lat,lng) level 3 으로 맞추고
+       작업 공간에 없는 신호면 임시 포커스 핀 + 위치 정보 카드를 보여 준다.
+     · [초록불 지도로 열기 ↗]는 target=_blank rel="noopener noreferrer" 안전 링크. */
+  var AI_MAP_CARDS_MAX = 3;
+  var AI_MINI_MAP_MAX = 3;
+  var AI_MINI_MAPS = [];
+  function aiValidCoords(x) {
+    if (!x) return false;
+    var la = Number(x.lat), ln = Number(x.lng);
+    if (!isFinite(la) || !isFinite(ln)) return false;
+    if (la < -90 || la > 90 || ln < -180 || ln > 180) return false;
+    if (la === 0 && ln === 0) return false;
+    return true;
+  }
+  function aiFoundLocations(lookups) {
+    var out = [];
+    (Array.isArray(lookups) ? lookups : []).forEach(function (x) {
+      if (x && x.found === true && aiValidCoords(x)) out.push(x);
+    });
+    return out;
+  }
+  function aiFmtCoord(n) {
+    var v = Number(n);
+    if (!isFinite(v)) return '';
+    var s = v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+    return s === '-0' ? '0' : s;
+  }
+  function aiShareLink(x) {
+    return SIGNAL_SHARE_URL + encodeURIComponent(String((x && x.id) || ''));
+  }
+  function aiMetaText(x) {
+    var parts = [];
+    if (x.region) parts.push(String(x.region));
+    if (x.jibun) parts.push(String(x.jibun) + ' 부근');
+    if (x.road) parts.push('도로명 ' + String(x.road));
+    return parts.join(' · ') || String(x.location || x.id || '');
+  }
+  function aiMiniMapFallback(inst) {
+    var host = inst && inst.host; if (!host) return;
+    var x = inst.lookup || {};
+    host.textContent = '';
+    host.classList.remove('is-live', 'is-closed');
+    host.classList.add('is-offline');
+    host.dataset.mapState = 'offline';
+    host.appendChild(el('div', { class: 'aimap-offline', attrs: { 'aria-hidden': 'true' } }, [
+      el('span', { class: 'aimap-pin' }, [el('span', { class: 'omap-pin' }, [el('i')])])
+    ]));
+    host.appendChild(el('span', { class: 'aimap-tag', text: '좌표 미리보기 · 카카오맵 연결 대기' }));
+    host.appendChild(el('span', { class: 'aimap-coord mono', text: aiFmtCoord(x.lat) + ', ' + aiFmtCoord(x.lng) }));
+  }
+  function aiMiniMapRelease(inst) {
+    if (!inst || !inst.live) return;
+    try { if (inst.overlay && inst.overlay.setMap) inst.overlay.setMap(null); } catch (e) {}
+    try { if (inst.map && inst.map.setMap) inst.map.setMap(null); } catch (e) {}
+    inst.overlay = null; inst.map = null; inst.live = false;
+    var host = inst.host; if (!host) return;
+    host.textContent = '';
+    host.classList.remove('is-live', 'is-offline');
+    host.classList.add('is-closed');
+    host.dataset.mapState = 'closed';
+    host.appendChild(el('div', { class: 'aimap-closed' }, [
+      el('span', { class: 'aimap-closed-t', text: '지도 미리보기 접힘 · ' + inst.id }),
+      el('button', { class: 'ai-loc-reopen', type: 'button', text: '지도 다시 보기', on: { click: function () { aiMiniMapRemount(inst); } } })
+    ]));
+  }
+  function aiMiniMapDestroy(inst) {
+    if (!inst) return;
+    try { if (inst.overlay && inst.overlay.setMap) inst.overlay.setMap(null); } catch (e) {}
+    try { if (inst.map && inst.map.setMap) inst.map.setMap(null); } catch (e) {}
+    inst.overlay = null; inst.map = null; inst.live = false;
+    var idx = AI_MINI_MAPS.indexOf(inst); if (idx >= 0) AI_MINI_MAPS.splice(idx, 1);
+  }
+  function aiMiniMapCleanupNode(node) {
+    if (!node || !node.querySelectorAll) return;
+    var hosts = node.querySelectorAll('.ai-loc-map');
+    for (var i = 0; i < hosts.length; i++) {
+      for (var j = AI_MINI_MAPS.length - 1; j >= 0; j--) if (AI_MINI_MAPS[j].host === hosts[i]) aiMiniMapDestroy(AI_MINI_MAPS[j]);
+    }
+  }
+  function aiMiniMapMount(inst) {
+    if (!inst || inst.live || !inst.host) return;
+    if (!document.body.contains(inst.host)) return;
+    var km = window.kakao && window.kakao.maps;
+    if (!km || !km.Map || !km.LatLng) { aiMiniMapFallback(inst); return; }
+    var liveOthers = AI_MINI_MAPS.filter(function (o) { return o !== inst && o.live; });
+    while (liveOthers.length >= AI_MINI_MAP_MAX) aiMiniMapRelease(liveOthers.shift());
+    var host = inst.host;
+    host.textContent = '';
+    host.classList.remove('is-offline', 'is-closed');
+    try {
+      var pos = new km.LatLng(Number(inst.lookup.lat), Number(inst.lookup.lng));
+      var map = new km.Map(host, { center: pos, level: 4, draggable: true, scrollwheel: false });
+      var node = el('div', { class: 'ai-mini-pin' }, [
+        el('span', { class: 'ai-mini-pin-label', text: inst.id }),
+        el('span', { class: 'omap-pin' }, [el('i')])
+      ]);
+      var ov = null;
+      if (typeof km.CustomOverlay === 'function') ov = new km.CustomOverlay({ map: map, position: pos, content: node, xAnchor: 0.5, yAnchor: 1, clickable: false, zIndex: 5 });
+      else if (typeof km.Marker === 'function') ov = new km.Marker({ map: map, position: pos });
+      inst.map = map; inst.overlay = ov; inst.live = true;
+      host.classList.add('is-live');
+      host.dataset.mapState = 'live';
+      var idx = AI_MINI_MAPS.indexOf(inst);
+      if (idx >= 0 && idx !== AI_MINI_MAPS.length - 1) { AI_MINI_MAPS.splice(idx, 1); AI_MINI_MAPS.push(inst); }
+    } catch (e) {
+      inst.live = false; inst.map = null; inst.overlay = null;
+      aiMiniMapFallback(inst);
+    }
+  }
+  function aiMiniMapActivate(inst) {
+    if (!inst || inst.live) return;
+    if (kakaoSdkReady()) { aiMiniMapMount(inst); return; }
+    ensureKakaoSdk(function (ok) {
+      if (!inst.host || !document.body.contains(inst.host) || inst.live) return;
+      if (ok && kakaoSdkReady()) aiMiniMapMount(inst); else aiMiniMapFallback(inst);
+    });
+  }
+  function aiMiniMapRemount(inst) {
+    if (!inst || inst.live) return;
+    var idx = AI_MINI_MAPS.indexOf(inst); if (idx >= 0) AI_MINI_MAPS.splice(idx, 1);
+    AI_MINI_MAPS.push(inst);
+    if (kakaoSdkReady()) { aiMiniMapMount(inst); return; }
+    ensureKakaoSdk(function (ok) {
+      if (!inst.host || !document.body.contains(inst.host) || inst.live) return;
+      if (ok && kakaoSdkReady()) aiMiniMapMount(inst); else aiMiniMapFallback(inst);
+    });
+  }
+  function buildAILocationCard(x) {
+    var id = String(x.id || '');
+    var card = el('div', { class: 'ai-loc-card', dataset: { sig: id } });
+    var host = el('div', { class: 'ai-loc-map', dataset: { sig: id, mapState: 'offline' }, attrs: { 'aria-label': id + ' 위치 미니 지도' } });
+    card.appendChild(host);
+    var inst = { id: id, lookup: x, host: host, card: card, map: null, overlay: null, live: false };
+    AI_MINI_MAPS.push(inst);
+    aiMiniMapFallback(inst);
+    var body = el('div', { class: 'ai-loc-body' });
+    body.appendChild(el('div', { class: 'ai-loc-top' }, [
+      el('button', {
+        class: 'ai-loc-idbtn', type: 'button', attrs: { 'aria-label': id + ' 신호 ID 복사', title: '신호 ID 복사' },
+        on: { click: function () { copyText(id, '신호 ID가 복사됐어요 · ' + id); } }
+      }, [
+        el('span', { class: 'ai-loc-id mono', text: id }),
+        el('span', { class: 'ai-loc-copyico', attrs: { 'aria-hidden': 'true' }, html: IC.copy })
+      ]),
+      x.kind ? el('span', { class: 'ai-loc-kind', text: String(x.kind) }) : null
+    ]));
+    body.appendChild(el('div', { class: 'ai-loc-where', text: aiMetaText(x) }));
+    body.appendChild(el('div', { class: 'ai-loc-coord', text: aiFmtCoord(x.lat) + ', ' + aiFmtCoord(x.lng) }));
+    var mapBtn = el('button', { class: 'ai-loc-btn', type: 'button', text: '콘솔 지도에서 보기', on: { click: function () { focusSignalLookupOnConsoleMap(x); } } });
+    var share = el('a', { class: 'ai-loc-btn ghost', text: '초록불 지도로 열기 ↗', attrs: { target: '_blank', rel: 'noopener noreferrer', 'aria-label': id + ' 초록불 지도로 열기(새 탭)' } });
+    share.href = aiShareLink(x);
+    body.appendChild(el('div', { class: 'ai-loc-actions' }, [mapBtn, share]));
+    card.appendChild(body);
+    return { card: card, inst: inst };
   }
   function answerAIFree(q, opts, lookups) {
     if (lookups && lookups.length) { pushLocalBot(buildSignalLocationResponse(lookups), opts); return; }
@@ -4606,11 +4923,14 @@
     $('zoomInBtn').addEventListener('click', function () { MapView.zoom(1); });
     $('zoomOutBtn').addEventListener('click', function () { MapView.zoom(-1); });
     $('mapHomeBtn').addEventListener('click', function () {
+      State.mapFocus = null;
       MapView.zoomIdx = 3;
       if (MapView.mode === 'kakao' && MapView.kMap) { try { MapView.kMap.setLevel(7); } catch (e) {} }
       MapView.setCenter(MapView.homeCenter.lat, MapView.homeCenter.lng);
+      renderMapPanel();
       MapView.render();
     });
+    if ($('mapFocusCloseBtn')) $('mapFocusCloseBtn').addEventListener('click', onMapFocusClose);
     $('addSignalBtn').addEventListener('click', openAddForm);
     $('undoBtn').addEventListener('click', function () { undoLast({ origin: '지도 도구 모음' }); });
     $('historyBtn').addEventListener('click', toggleHistory);
@@ -4739,6 +5059,7 @@
   window.__krAdmin = {
     state: State,
     ai: AI,
+    map: MapView,
     flags: { ENABLE_DEMO_PREVIEW: ENABLE_DEMO_PREVIEW, DEMO_ALLOWED: DEMO_ALLOWED, IS_LOCAL_HOST: IS_LOCAL_HOST },
     api: {
       state: State.api,

@@ -448,6 +448,8 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-3)
 .omap-marker.sel { z-index: 6; }
 .omap-marker.sel .omap-pin { width: 30px; height: 30px; box-shadow: 0 0 0 4px rgba(56, 139, 253, .28), 0 0 0 9px rgba(56, 139, 253, .12); }
 .omap-marker.temp .omap-pin { background: var(--amber); animation: pop .35s var(--ease); }
+.omap-marker.focus { z-index: 7; pointer-events: none; }
+.omap-marker.focus .omap-pin { background: var(--amber); box-shadow: 0 0 0 4px rgba(210, 153, 34, .26), 0 0 0 9px rgba(210, 153, 34, .11); }
 .omap-lock { position: absolute; top: -7px; right: -9px; width: 15px; height: 15px; border-radius: 50%; background: #0B0F14; color: #E6EDF3; display: grid; place-items: center; border: 1.5px solid #30363D; z-index: 3; }
 .omap-label {
   position: absolute; left: 50%; bottom: calc(100% + 7px); transform: translateX(-50%); max-width: 190px; overflow: hidden; text-overflow: ellipsis;
@@ -462,6 +464,16 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-3)
 .map-pick-hint { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 9; max-width: calc(100% - 96px); background: #1F6FEB; color: #fff; font-size: 11.5px; font-weight: 650; padding: 6px 11px; border-radius: 99px; text-align: center; box-shadow: var(--sh-3); }
 .map-legend { position: absolute; left: 10px; bottom: 10px; z-index: 8; display: flex; gap: 9px; flex-wrap: wrap; background: rgba(13, 18, 24, .86); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border: 1px solid var(--line-soft); border-radius: 9px; padding: 5px 9px; font-size: 10.5px; font-weight: 650; color: var(--ink-3); }
 .map-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.map-focus-card { display: flex; flex-direction: column; gap: 6px; padding: 11px 13px; border-radius: 14px; border: 1px solid rgba(210, 153, 34, .42); background: rgba(210, 153, 34, .08); }
+.map-focus-card[hidden] { display: none; }
+.mfc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mfc-badge { font-size: 10.5px; font-weight: 750; color: var(--amber-deep); }
+.mfc-close { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-3); font-size: 11px; font-weight: 700; display: grid; place-items: center; }
+.mfc-close:hover { background: var(--surface-3); color: var(--ink); }
+.mfc-id { font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: 0; color: #F0F6FC; overflow-wrap: anywhere; }
+.mfc-meta { font-size: 12px; color: var(--ink-2); line-height: 1.5; overflow-wrap: anywhere; }
+.mfc-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.mfc-actions .btn { text-decoration: none; }
 .lg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .lg-cw { background: var(--green); }
 .lg-sg { background: var(--blue); }
@@ -614,6 +626,47 @@ body[data-mode="gate"] .ai-fab { display: none; }
 .ai-act.gray:hover { background: var(--surface-3); }
 .ai-time { font-size: 10.5px; color: var(--subtle); padding: 0 2px; }
 .ai-draft { margin-top: 7px; padding: 10px 11px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; font-size: 12.3px; line-height: 1.65; white-space: pre-wrap; color: var(--ink); overflow-wrap: anywhere; }
+/* ── 작업 도우미 AI · 신호 위치 미니 지도 카드 ── */
+.ai-md a.ai-link { color: #79C0FF; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.ai-locs { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.ai-loc-card { border: 1px solid #1C2530; background: #0B0F14; border-radius: 12px; overflow: hidden; max-width: 100%; box-shadow: 0 6px 18px rgba(0, 0, 0, .28); }
+.ai-loc-map { position: relative; height: 168px; background: #0C1218; overflow: hidden; border-bottom: 1px solid #1C2530; }
+.ai-loc-map.is-offline { height: 112px; }
+.ai-loc-map.is-closed { height: auto; }
+.ai-loc-map .aimap-offline { position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(90px 60px at 68% 30%, rgba(56, 139, 253, .20), transparent 70%),
+    linear-gradient(90deg, transparent calc(50% - .5px), rgba(148, 163, 184, .16) calc(50% - .5px), rgba(148, 163, 184, .16) calc(50% + .5px), transparent calc(50% + .5px)),
+    linear-gradient(0deg, transparent calc(50% - .5px), rgba(148, 163, 184, .16) calc(50% - .5px), rgba(148, 163, 184, .16) calc(50% + .5px), transparent calc(50% + .5px)),
+    repeating-linear-gradient(0deg, rgba(148, 163, 184, .06) 0 1px, transparent 1px 24px),
+    repeating-linear-gradient(90deg, rgba(148, 163, 184, .06) 0 1px, transparent 1px 24px),
+    #0C1218; }
+.ai-loc-map .aimap-pin { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -100%); display: block; line-height: 0; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .5)); }
+.ai-loc-map .aimap-pin .omap-pin { width: 28px; height: 28px; box-shadow: 0 0 0 5px rgba(56, 139, 253, .18), 0 0 0 10px rgba(56, 139, 253, .08); }
+.ai-loc-map .aimap-tag { position: absolute; left: 8px; top: 8px; max-width: calc(100% - 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; font-weight: 700; color: var(--ink-3); background: rgba(13, 18, 24, .86); border: 1px solid var(--line-soft); border-radius: 99px; padding: 2px 7px; }
+.ai-loc-map .aimap-coord { position: absolute; right: 8px; bottom: 8px; font-family: var(--mono); font-size: 10.3px; font-weight: 650; letter-spacing: 0; color: #79C0FF; background: rgba(13, 18, 24, .86); border: 1px solid var(--line-soft); border-radius: 6px; padding: 2px 6px; font-variant-numeric: tabular-nums; }
+.ai-loc-map .aimap-closed { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 10px; }
+.ai-loc-map .aimap-closed-t { font-size: 11px; font-weight: 650; color: var(--ink-3); overflow-wrap: anywhere; }
+.ai-loc-reopen { flex: 0 0 auto; height: 28px; padding: 0 9px; border-radius: 8px; border: 1px solid rgba(56, 139, 253, .42); background: rgba(56, 139, 253, .13); color: #79C0FF; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.ai-loc-reopen:hover { background: rgba(56, 139, 253, .22); }
+.ai-loc-map .ai-mini-pin { display: flex; flex-direction: column; align-items: center; gap: 3px; line-height: 0; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, .45)); }
+.ai-loc-map .ai-mini-pin-label { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; font-weight: 700; line-height: 1.3; color: #E6EDF3; background: #1C2530; border: 1px solid rgba(255, 255, 255, .10); border-radius: 6px; padding: 2px 6px; }
+.ai-loc-map .ai-mini-pin .omap-pin { width: 26px; height: 26px; }
+.ai-loc-body { padding: 9px 10px 10px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ai-loc-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.ai-loc-idbtn { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; border: 1px solid rgba(56, 139, 253, .42); background: rgba(56, 139, 253, .13); border-radius: 7px; padding: 2px 6px; cursor: pointer; }
+.ai-loc-idbtn:hover { background: rgba(56, 139, 253, .22); }
+.ai-loc-id { font-family: var(--mono); font-size: 11px; font-weight: 700; letter-spacing: 0; color: #79C0FF; overflow-wrap: anywhere; }
+.ai-loc-copyico { display: inline-grid; place-items: center; color: #79C0FF; opacity: .82; flex: 0 0 auto; }
+.ai-loc-kind { font-size: 10.5px; font-weight: 700; color: var(--ink-3); border: 1px solid var(--line); border-radius: 99px; padding: 2px 7px; white-space: nowrap; }
+.ai-loc-where { font-size: 11.8px; font-weight: 650; color: var(--ink); line-height: 1.45; overflow-wrap: anywhere; }
+.ai-loc-coord { font-family: var(--mono); font-size: 10.8px; color: var(--muted); letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.ai-loc-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 3px; }
+.ai-loc-btn { display: inline-flex; align-items: center; justify-content: center; flex: 1 1 auto; height: 30px; padding: 0 9px; border-radius: 8px; border: 1px solid rgba(56, 139, 253, .42); background: rgba(56, 139, 253, .13); color: #79C0FF; font: inherit; font-size: 11.5px; font-weight: 700; white-space: nowrap; text-decoration: none; cursor: pointer; }
+.ai-loc-btn:hover { background: rgba(56, 139, 253, .22); }
+.ai-loc-btn.ghost { border-color: var(--line); background: var(--surface); color: var(--ink-2); }
+.ai-loc-btn.ghost:hover { background: var(--surface-3); }
+.ai-loc-btn:focus-visible, .ai-loc-idbtn:focus-visible, .ai-loc-reopen:focus-visible { outline: 2px solid rgba(56, 139, 253, .55); outline-offset: 1px; }
 .ai-composer { display: flex; gap: 7px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line-soft); background: var(--surface); flex: 0 0 auto; }
 .ai-composer input { flex: 1; min-width: 0; height: 40px; border: 1px solid var(--line); border-radius: 10px; padding: 0 11px; font: inherit; font-size: 14px; color: var(--ink); background: var(--surface-2); }
 .ai-composer input:focus { outline: 2px solid rgba(56, 139, 253, .3); outline-offset: 0; background: var(--surface); border-color: rgba(56, 139, 253, .60); }

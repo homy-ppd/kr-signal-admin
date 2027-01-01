@@ -292,6 +292,18 @@
               </div>
             </div>
 
+            <div class="map-focus-card" id="mapFocusCard" hidden>
+              <div class="mfc-top">
+                <span class="mfc-badge">AI 위치 포커스 · 작업 공간에 없는 신호</span>
+                <button id="mapFocusCloseBtn" class="mfc-close" type="button" aria-label="임시 위치 포커스 닫기">✕</button>
+              </div>
+              <div class="mfc-id mono" id="mapFocusId"></div>
+              <div class="mfc-meta" id="mapFocusMeta"></div>
+              <div class="mfc-actions">
+                <a id="mapFocusShare" class="btn ghost sm" target="_blank" rel="noopener noreferrer" href="#">초록불 지도로 열기 ↗</a>
+              </div>
+            </div>
+
             <div class="side-card map-tickets-card">
               <div class="side-head"><h4>문의·제보 위치</h4><span class="side-sub" id="mapTicketCount">0건</span></div>
               <div id="mapTicketList" class="map-ticket-list"></div>
