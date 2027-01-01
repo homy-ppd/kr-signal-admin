@@ -102,7 +102,9 @@ begin
 
   -- 운영자(moderator · admin): moderation_status · report_count 변경과
   -- 숨김(hidden_pending_review · removed) 상태 행의 수정을 허용합니다.
-  if v_is_mod then
+  -- pg_trigger_depth() 가 1 보다 크면 내부 트리거(신고 누적 자동 숨김
+  -- signal_reports_after_insert 등)의 중첩 UPDATE 이므로 허용합니다.
+  if v_is_mod or pg_trigger_depth() > 1 then
     new.body := left(btrim(new.body), 80);
     return new;
   end if;
@@ -137,7 +139,7 @@ create trigger trg_signal_comments_before_update
   for each row execute function public.signal_comments_before_update();
 
 comment on function public.signal_comments_before_update() is
-  '댓글 수정 트리거: 운영자(moderator/admin)는 숨김·공개 복구와 숨김 행 수정 허용, 일반 사용자는 본문만(공개 행 · 2자 이상) (fix_moderator_comment_update.sql)';
+  '댓글 수정 트리거: 운영자(moderator/admin)와 내부 트리거는 숨김·공개 복구와 숨김 행 수정 허용, 일반 사용자는 본문만(공개 행 · 2자 이상) (fix_moderator_comment_update.sql)';
 
 -- 6) PostgREST 스키마 캐시 갱신 알림
 notify pgrst, 'reload schema';
