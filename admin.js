@@ -2585,8 +2585,15 @@
       return;
     }
     AI.lastMode = 'fallback';
-    /* Worker 미연결(503)·오류·네트워크 실패 → 로컬 규칙 도우미로 매끄럽게 폴백 + 정직한 배지 */
-    answerAIFree(q, { badge: AI_BADGE_FALLBACK, badgeKind: 'lg-warn' });
+    /* Worker 미연결(503)·오류·네트워크 실패 → 로컬 규칙 도우미로 매끄럽게 폴백 + 정확한 사유 배지 */
+    var detail = '';
+    if (res && res.reason === 'worker' && res.status) {
+      detail = 'HTTP ' + res.status + (res.error && res.error !== ('HTTP ' + res.status) ? ' · ' + res.error : '');
+    } else if (res && res.reason) {
+      detail = String(res.reason);
+    }
+    var fbBadge = detail ? (AI_BADGE_FALLBACK + ' (' + detail + ')') : AI_BADGE_FALLBACK;
+    answerAIFree(q, { badge: fbBadge, badgeKind: 'lg-warn' });
   }
   function buildSummaryResponse() {
     var s = summaryData();
