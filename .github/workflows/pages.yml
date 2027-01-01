@@ -1,0 +1,50 @@
+name: Deploy GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      kakao_js_key:
+        description: "Kakao JS key (optional; fallback when no secret/variable)"
+        required: false
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Build site and inject Kakao JS key
+        env:
+          KAKAO_JS_KEY: ${{ secrets.KAKAO_JS_KEY || vars.KAKAO_JS_KEY || inputs.kakao_js_key }}
+        run: |
+          set -euo pipefail
+          [[ "$KAKAO_JS_KEY" =~ ^[A-Za-z0-9]{32}$ ]] || { echo "bad KAKAO_JS_KEY"; exit 1; }
+          grep -q 'var ENABLE_DEMO_PREVIEW = false;' admin.js || { echo "demo preview on"; exit 1; }
+
+          rm -rf _site && mkdir -p _site
+          cp index.html admin.js styles.css _site/ && cp -r data vendor _site/
+          [ "$(grep -o '__KAKAO_JS_KEY__' _site/index.html | wc -l | tr -d ' ')" = 1 ] || { echo "need 1 placeholder"; exit 1; }
+          sed -i "s/__KAKAO_JS_KEY__/${KAKAO_JS_KEY}/g" _site/index.html
+          ! grep -q '__KAKAO_JS_KEY__' _site/index.html || { echo "placeholder left"; exit 1; }
+          grep -q 'kakao-js-key" content="[A-Za-z0-9]\{32\}"' _site/index.html || { echo "meta not injected"; exit 1; }
+          ! grep -rnE 'sb_secret_|eyJ[A-Za-z0-9_-]{10,}\.' _site/index.html _site/admin.js _site/styles.css || { echo "secret-like token"; exit 1; }
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
