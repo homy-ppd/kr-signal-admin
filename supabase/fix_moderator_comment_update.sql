@@ -104,7 +104,7 @@ begin
   -- 숨김(hidden_pending_review · removed) 상태 행의 수정을 허용합니다.
   -- pg_trigger_depth() 가 1 보다 크면 내부 트리거(신고 누적 자동 숨김
   -- signal_reports_after_insert 등)의 중첩 UPDATE 이므로 허용합니다.
-  if v_is_mod or pg_trigger_depth() > 1 then
+  if v_is_mod or pg_trigger_depth() not between 0 and 1 then
     new.body := left(btrim(new.body), 80);
     return new;
   end if;
