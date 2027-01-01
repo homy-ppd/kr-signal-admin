@@ -2868,7 +2868,16 @@
   }
   /* 후속 질문(「이 신호는 보행자 신호등이야?」)에서 직전 3개 메시지의 가장 최근 신호 ID를 찾는다. */
   var AI_RECENT_ID_SCAN = 3;
-  var AI_SIGNAL_FOLLOWUP_RE = /(?:이|그|저|해당|방금|위)\s*신호|신호등|보행자?\s*신호|보행\s*신호|차량|자동차|보행|신호\s*유형|신호\s*종류|무슨\s*신호|어떤\s*신호|신호야|신호인|그거|저거|이거|여기|출처|좌표|기준일|공유\s*링크|위치|어디/;
+  var AI_SIGNAL_FOLLOWUP_RE = /(?:이|그|저|해당|방금|위)\s*신호|신호등|보행자?\s*신호|보행\s*신호|차량|자동차|보행|신호\s*유형|신호\s*종류|무슨\s*신호|어떤\s*신호|신호야|신호인|그거|저거|이거|여기/;
+  /* 짧은 되묻기(「어디쯤이야?」·「출처는?」)만 허용 — 요약·처리·문의 같은 다른 주제 질문에 신호 ID를 잘못 붙이지 않는다. */
+  var AI_SHORT_FOLLOWUP_RE = /어디|위치|출처|좌표|기준일|공유\s*링크/;
+  var AI_OTHER_TOPIC_RE = /처리|요약|브리핑|초안|답변|문의|댓글|신고|보정|회원|운영진|지역|잠금|통계|지도|추가|수정|삭제|되돌|이상값/;
+  function isSignalFollowUpQuestion(q) {
+    var t = String(q || '').trim();
+    if (!t) return false;
+    if (AI_SIGNAL_FOLLOWUP_RE.test(t)) return true;
+    return t.length <= 24 && AI_SHORT_FOLLOWUP_RE.test(t) && !AI_OTHER_TOPIC_RE.test(t);
+  }
   function recentSignalIdsForFollowUp(q) {
     var msgs = Array.isArray(State.aiMessages) ? State.aiMessages : [];
     var end = msgs.length - 1;
@@ -3097,7 +3106,7 @@
     var ids = extractSignalIds(q);
     var fromRecent = false;
     /* 질문에 신호 ID가 없어도 「이 신호」·「그거 보행자야?」 같은 후속 질문이면 직전 메시지의 ID를 이어받는다. */
-    if (!ids.length && AI_SIGNAL_FOLLOWUP_RE.test(String(q || ''))) {
+    if (!ids.length && isSignalFollowUpQuestion(q)) {
       ids = recentSignalIdsForFollowUp(q);
       if (ids.length) fromRecent = true;
     }
