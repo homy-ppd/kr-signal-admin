@@ -1176,7 +1176,7 @@
     if (tab === 'regions') loadRegionsData(false);
     if (tab === 'users') { loadUsersData(false); startUsersWatch(); } else { stopUsersWatch(); }
     renderAll();
-    if (tab === 'map') { MapView.render(); }
+    if (tab === 'map') { MapView.relayoutAndRender(); }
   }
 
   /* ── ① 문의·제보 ── */
@@ -2161,7 +2161,7 @@
       State.selectedSignalId = active.id;
       State.formMode = 'edit'; State.pickPreview = null;
       fillSignalForm(active);
-      MapView.render();
+      MapView.relayoutAndRender();
       renderMapPanel();
       toast('지도에서 ' + id + ' 위치로 이동했어요', 'info');
     } else {
@@ -2174,7 +2174,7 @@
       State.formMode = 'edit'; State.pickPreview = null;
       resetFormEmpty();
       showFormMsg('AI 위치 미리보기 중이에요. 이 신호는 아직 작업 공간에 없어 지도에 임시 핀으로 표시했어요.');
-      MapView.render();
+      MapView.relayoutAndRender();
       renderMapPanel();
       toast('콘솔 지도에서 ' + id + ' 위치를 임시 핀으로 표시했어요', 'info');
     }
@@ -2361,7 +2361,7 @@
       initOfflineMap();
       loadKakaoSdk(key, function (ok) {
         if (!ok || State.mode === 'gate') return;
-        try { destroyOfflineMap(); initKakaoMap(); MapView.render(); renderMapPanel(); } catch (e) {}
+        try { destroyOfflineMap(); initKakaoMap(); MapView.relayoutAndRender(); renderMapPanel(); } catch (e) {}
       });
       return;
     }
@@ -2517,6 +2517,11 @@
   MapView.render = function () {
     if (!MapView.inited) return;
     if (MapView.mode === 'kakao') renderKakaoMarkers(); else renderOfflineMarkers();
+  };
+  /* 패널이 보이게 된 뒤 카카오 지도 크기를 다시 재고 마커를 그린다(숨어 있는 동안 만든 지도는 크기가 0이라 마커가 붙지 않음). */
+  MapView.relayoutAndRender = function () {
+    if (MapView.mode === 'kakao' && MapView.kMap && MapView.kMap.relayout) { try { MapView.kMap.relayout(); } catch (e) {} }
+    MapView.render();
   };
   MapView.setCenter = function (lat, lng) {
     MapView.center = { lat: lat, lng: lng };
