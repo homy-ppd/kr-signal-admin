@@ -5,7 +5,7 @@
 
 - 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql`(★ 미실행·승인 대기)
 - 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
-- 라이브(배포 시): `https://homy-ppd.github.io/kr-signal-admin/` (아직 배포하지 않음)
+- 라이브: `https://homy-ppd.github.io/kr-signal-admin/` — GitHub Pages(`.github/workflows/pages.yml`). 배포 빌드에서 `ENABLE_DEMO_PREVIEW = false`(프로덕션)로 바꾸고 `KAKAO_JS_KEY`는 `workflow_dispatch` 입력·저장소 secret/variable 로만 주입합니다(저장소에는 자리표시자만).
 
 ---
 
@@ -173,4 +173,4 @@
 - **실제 Supabase 로그인/Realtime 실연동**은 SQL 실행 전이라 실서버에서 확인하지 못했고, 위 D는 fake 클라이언트로 클라이언트 로직·권한 분기를 검증한 것입니다.
 - **카카오 실지도**는 `__KAKAO_JS_KEY__` 주입 후에만 동작(로컬·검증은 오프라인 지도 폴백). 실기기 회전/마커 확인 필요.
 - **지도 신호 추가/수정의 DB 저장**은 신호 좌표 테이블이 아직 없어 브라우저 작업 공간(로컬)에만 저장됩니다. 서버 반영이 필요하면 별도 테이블 + SQL 패치가 다음 단계입니다.
-- 배포(GitHub Pages)는 하지 않았습니다.
+- 배포 완료: GitHub Pages `https://homy-ppd.github.io/kr-signal-admin/` (프로덕션 빌드 — 데모 진입 차단, 비로그인 시 로그인 게이트만 노출). 실제 Supabase 관리자 로그인·Realtime 실연동·카카오 실지도는 `supabase/admin_rls.sql` 실행 + 첫 관리자 등록 후 실기기에서 확인이 남아 있습니다.

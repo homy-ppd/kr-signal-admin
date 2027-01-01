@@ -5,7 +5,7 @@
    · 실데이터 모드: support_tickets · signal_comments · signal_reports · signal_edits
      Realtime(postgres_changes) 구독 → 목록·요약·신규 배지·토스트 즉시 갱신
    · 데모 미리보기: ENABLE_DEMO_PREVIEW 플래그로 실제 서버와 완전히 분리된 정적 샘플
-   · 지도·신호: 카카오맵(__KAKAO_JS_KEY__ 자리표시자) 또는 오프라인 지도 폴백
+   · 지도·신호: 카카오맵(배포 시 주입하는 Kakao JS 키, 없으면 오프라인 지도 폴백)
      신호등 추가 · 수정 · 삭제 · 되돌리기(Undo 스택) · 변경 이력
    · 작업 도우미 AI: 무료 로컬 규칙 기반 어시스턴트 (외부 API 호출 0회)
    · 비밀번호·비밀 키는 코드에 하드코딩하지 않습니다. (공개 publishable 키만 사용)
