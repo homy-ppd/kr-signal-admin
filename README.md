@@ -140,6 +140,12 @@
   4. **`최근 변경 되돌리기 안내`** — 되돌리기 스택 요약 + `되돌리기 제안 (N)`·`지도 탭 열기`·`변경 이력 보기` 칩.
 - **AI 쓰기 안전장치(제안 → 관리자 확인 모달 → 실행)**: 작업 도우미 AI는 어떤 상태도 직접 바꾸지 않습니다. `되돌리기 제안 (N)`을 누르면 **확인 모달**(대상·내용·되돌리면 이전 값·감사 로그 안내)만 뜨고 아무것도 바뀌지 않습니다. 모달의 **`확인 후 실행`**을 눌러야 `undoLast({ viaAI: true, confirmed: true })`가 실행되며, `확인` 없이 AI 경로로 호출하면 코드가 거부합니다. 실행 결과는 감사 로그에 `되돌리기 · AI 제안 → 관리자 확인 실행`(누가·언제·이전 값)으로 기록됩니다. `취소`/배경 클릭/Escape는 상태 변화 없이 닫힙니다. (지도 도구 모음의 Undo는 관리자가 직접 누르는 버튼이라 바로 실행됩니다.) `신호등 추가` 칩은 추가 입력 폼을 여는 이동 동작일 뿐 저장하지 않습니다(저장은 관리자가 [신호 추가]를 눌러야 적용).
 - 모든 응답은 즉시 재계산되어 실시간 변경·되돌리기 결과가 다음 답변에 반영됩니다.
+- **신호 위치 질문(sg-·cw-·osm-·tgis-·레거시 c-/s-/o- ID → 지역·좌표 lookup)**: 질문에 신호 ID 가 있을 때만 `homy-ppd/kr-signal` 공개 샤드(`data/shards/<코드>.json` · 레거시 `eco-legacy.json`)를 온디맨드로 받아(세션 내 캐시 `SIGNAL_SHARD_CACHE`) 해당 행의 좌표·도로명·지번·지역 라벨을 찾아 `context.signalLookup` 에 넣습니다. 공개 샤드 경로는 **jsDelivr(`cdn.jsdelivr.net/gh/homy-ppd/kr-signal@main/data/`) → `raw.githubusercontent.com/homy-ppd/kr-signal/main/data/` → GitHub Pages** 순으로 시도합니다(라이브 `kr-signal` Pages 는 번들 `data.json` 만 제공해 `data/shards/*.json` 은 404). AI 가 `전북 전주시 덕진구 · 송천동2가 1325-5 부근(위도 35.87503, 경도 127.12722) · 도로명 세병로` 와 공유 링크 `https://homy-ppd.github.io/kr-signal/?signal=<id>` 를 근거로 답하고, 없는 ID·조회 실패·`api-seoul-*`(정적 좌표 없음)는 추측하지 않고 없다고 답합니다. `tickets`·`pendingComments`·`recentEdits` 각 항목에도 `signal_region` 라벨이 붙고 상단 문구는 **`작업 신호 N개`** 로 표시합니다. **Worker `/api/ai/admin` 은 클라이언트 `context` 문자열을 시스템 프롬프트에 그대로 붙이므로 수정·재배포하지 않았습니다.**
+- **안전한 마크다운 렌더(`renderAIMarkdown`)**: AI 답변(Workers AI·로컬 규칙 공통 `pushAIBot` lead)에서 `**굵게**` → `strong`, `` `코드` `` → `code`, 줄머리 `* `·`- ` → `ul.ai-md-list li`, 빈 줄 단락 → `p.ai-md-p`, 개행을 **DOM 노드(textContent)만으로** 조립합니다(HTML 태그는 글자 그대로 표시 · XSS 없음). 스타일은 다크 옵스 테마의 `.ai-md` 계열.
+- Worker 503 등의 폴백(`answerAIFree`)에서도 질문에 ID 가 있으면 같은 lookup 으로 위치·공유 링크를 로컬 규칙 답변으로 보여 주고, lookup 이 없으면 찾지 못했다고 정직하게 안내합니다.
+
+### 댓글·신고 탭 안내문(.hint) 레이아웃 수정
+- `.hint` 가 `display:flex` 라 텍스트 노드와 `<code>hidden_pending_review</code>` 가 각각 flex 아이템이 되어 390px 에서 글자가 세로로 한 글자씩 쪼개지고 코드 박스가 거대해지던 문제를 **`display:block` 텍스트 흐름**(`.hint-dot` `inline-grid` · `.hint-text` span · `code` inline · `overflow-wrap:anywhere`)으로 고쳤습니다. 다른 탭의 `.hint` 도 390px 에서 넘침·깨짐 0 을 검증했습니다.
 
 ### 보정 삭제 (최근 보정 · 지도·신호 상세 · reset 감사 로그)
 - 「최근 보정」 탭의 각 보정 항목에 위험 스타일 **`삭제`** 버튼, 지도·신호 상세의 `공유 보정값` 박스에 **`보정 삭제`** 버튼. 클릭하면 **2단계 확인 모달**(신호 ID·지역·기존 초록/점멸/빨강 값 + "원본 기본값으로 돌아가며 감사 로그에 남습니다")이 먼저 뜨고, `확인 후 실행 (보정 삭제)`를 눌러야 적용됩니다.
@@ -251,6 +257,20 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 
 ---
 
+## 3-4. 운영자 댓글 숨김·공개 복구 권한 복구 — `supabase/fix_moderator_comment_update.sql` (★ 사용자 실행 대기)
+
+- **증상(실서버)**: 「댓글·신고」 탭에서 `숨김 처리` / `공개 복구` / `숨김 유지` → 토스트 `숨김 처리하지 못했어요 · permission denied for table signal_comments`.
+- **원인**: `allow_own_comment_edit_delete.sql` 의 `revoke update, delete on public.signal_comments from anon, authenticated; grant update (body) ...;` 가 그 전에 적용된 `admin_rls.sql` 의 `grant update (moderation_status, report_count) ...` 컬럼 권한을 회수했고, 같은 SQL 이 만든 `signal_comments_before_update()` 트리거가 `moderation_status`·`report_count` 변경과 `old.moderation_status != 'visible'`(숨김 행) 수정을 전부 차단하고 있었습니다.
+- **이 파일(idempotent · 꺾쇠 괄호 `<` `>` 문자 0개 — 채팅 복붙 안전 · pglast 파싱 20문 성공)**:
+  1. `grant update (moderation_status, report_count) on public.signal_comments to authenticated;` 재부여 (기존 `grant update (body)` · `grant delete on public.signal_comments` 유지 · `revoke update/delete` 없음).
+  2. `signal_comments_moderator_read` · `signal_comments_moderator_update` 정책, `signal_reports_moderator_read` · `signal_reports_moderator_delete` 정책과 `grant delete on public.signal_reports to authenticated;` 를 `admin_rls.sql` 과 동일하게 idempotent 재보장.
+  3. `signal_comments_before_update()` 교체(`security definer` · `set search_path = public`): `coalesce(public.is_moderator(), false)` 가 true 면 `moderation_status`·`report_count` 변경과 숨김 상태 행 수정 허용 — 보호 컬럼(`comment_id`·`signal_id`·`author_id`·`created_at`) 변경만 계속 차단. 일반 사용자는 기존 규칙 그대로(보호 컬럼·`moderation_status`·`report_count` 변경 차단 · `old.moderation_status is distinct from 'visible'` 차단 · `body` trim 후 `between 0 and 1` 이면 `INVALID_BODY` 차단).
+  4. `notify pgrst, 'reload schema';`
+- **실행 방법**: Supabase SQL Editor `https://supabase.com/dashboard/project/aevucdwmfnqmxzpsnsfa/sql/new` 에 파일 전체를 붙여넣고 **Run** → 관리자 콘솔 새로고침(`?v=...`). 실행 순서: `… → admin_rls.sql → admin_team_and_regions.sql → admin_users.sql → ★ fix_moderator_comment_update.sql`.
+- **검증 상태**: 정적(SQL 문법·정책·함수 분기·꺾쇠 0개)과 클라이언트 fake 흐름만 검증했습니다. 실서버 SQL 미실행이며 `signal_comments` 의 moderator 권한으로 실제 PATCH 하는 동작은 **사용자 실기기 확인 대기**입니다(anon-key REST 직접 호출은 차단 401 수준만 확인 가능).
+
+---
+
 ## 4. 검증 결과 (Playwright · Chromium headless)
 
 - 스크립트
@@ -258,6 +278,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
   - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내 · 라이브 배포·게이트 보안): **123 passed / 0 failed** (`users_report.json`)
   - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0·다크 옵스 앱 아이콘/PWA 메타·manifest 파싱): **84 passed / 0 failed** (`live_report.json`)
+  - `kr-signal-admin-verify/verify_aifix.py` — **댓글 권한 SQL · 힌트 레이아웃 · AI 신호 위치 lookup · 마크다운 렌더 신규 검증**(정적 SQL pglast · 390px .hint · 컨텍스트 signalLookup/signal_region · 온디맨드 샤드 조회·세션 캐시·폴백 · 마크다운/XSS · Worker 503 폴백 · 라이브 배포 반영 + 라이브 캡처 2장): **83 passed / 0 failed** (`aifix_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
@@ -265,6 +286,9 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `/workspace/browser/kr-admin-api-status-panel.png` — 1280×900, 로그인 후 실시간 공공 API 상태판(Worker 목업 정상 3줄 로그)
   - `/workspace/browser/kr-admin-users-preview.png` — 1280×900, 데모 미리보기 `회원` 탭 + 회원 활동 상세 서랍(수정한 신호·남긴 댓글·보낸 문의 타임라인)
   - `/workspace/browser/kr-admin-app-icon-preview.png` — 1320×700, 다크 옵스 앱 아이콘 미리보기(마스터·홈 화면 squircle·180/192/64 실물 파일·팔레트)
+  - `/workspace/browser/kr-admin-live-comments-hint-390.png` — 라이브 390×844(@2x), 댓글·신고 탭 `.hint` 정상 표시(코드 inline · 3줄 줄바꿈 · 가로 넘침 0)
+  - `/workspace/browser/kr-admin-live-ai-location.png` — 라이브 1280×900, 작업 도우미 AI `sg-52113-caa378 어디쯤 신호등이야?` → 지역·좌표·공유 링크 답변 + 굵은 글씨/코드/불릿 렌더 (라이브 빌드 · fake 인증 · Worker 응답 목업, 샤드 조회는 실제 공개 데이터)
+  - `/workspace/browser/kr-admin-fix-hint-390-demo.png` — 로컬 데모 빌드 390×844(@2x), 댓글·신고 탭 `.hint` (보조 캡처)
 - 커버 범위
   - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성 + **AI 업그레이드 정적 점검**(`POST /api/ai/admin` · Bearer 토큰 · 배지 3종 · 정직 폴백 · 컨텍스트 6,000자 · history 12메시지 · live 전용 호출 · 쓰기 확인 모달 유지) + **보정 삭제 정적 점검**(2단계 확인 모달 · `admin_delete_calibration` RPC · SQL 미적용 안내 · signal_edits 삭제/update 없음) + **SQL3 정적**(`allow_calibration_delete.sql` idempotent · is_moderator DELETE 정책 · RPC security definer · 감사 로그 1줄 · append-only · 중립 문구) + 배포 저장소(deploy) 반영·`ENABLE_DEMO_PREVIEW=false` 유지.
   - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내) + 「오프라인 규칙 폴백」 배지** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **보정 삭제: [삭제] → 2단계 확인 모달(신호 ID·지역·기존 초록/점멸/빨강·"원본 기본값으로 돌아가며 감사 로그에 남습니다") → 취소(상태 변화 0) → 확인 후 실행 → 기록 3건 「삭제됨」 배지 + reset 감사 기록 1건 추가(총 11건, 기록 삭제 0) · 요약 카드(오늘 보정 수) 감소 · 이상값 경고 2→1 · 변경 이력 감사 로그** → **지도·신호 상세 보정 삭제(공유 보정값 박스 → 확인 모달 → 실행 시 박스 숨김·reset 1건 추가)** → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.
@@ -278,9 +302,13 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - **E2**: `ENABLE_DEMO_PREVIEW=true` 그대로인 빌드를 로컬 아닌 호스트(`admin.example.test`)로 열었을 때 `DEMO_ALLOWED=false`·버튼 숨김·`#demo` 차단(프로덕션 호스트 가드).
   - **F**: 최종 스크린샷 2장 + 해당 화면 콘솔 에러 0.
   - **G 회원 탭 (verify_users.py · 123 passed)**: 정적 — `admin_users.sql` pglast 문법 0건 · 두 RPC security definer + 첫 줄 `is_admin()`/`ADMIN_ONLY(42501)` · anon 권한 회수 · `realtime.messages` alter 없음 · `user_profiles` 이메일 미저장/RLS/트리거 예외 삼킴 · 비교 연산자 `<`/`>` 미사용 · `ENABLE_DEMO_PREVIEW=false` 유지 · 에코시티 0건. 데모(배포 폴더 임시 복사본에서만 플래그 on) — 회원 11명 카드(닉네임·이메일·권한 배지·가입일·최근 접속·수정/댓글/문의) · 검색(이메일/닉네임/UID/빈 결과) · 정렬 3종 · 상세 서랍(수정2/댓글1/문의2 · 종류별 탭 · 최신순 · 신호 ID 복사 토스트) · 닫기(×/Esc/배경) · XSS 미실행 · 데스크톱/모바일 오버플로 0 · 모바일 하단 시트. 실서버(fake) — `admin_list_users`/`admin_user_activity(p_user_id)` 호출 · Realtime `signal_edits` INSERT 로 열린 상세 즉시 추가·수정 1→2 · `signal_comments` INSERT · `support_tickets` UPDATE 상태 "완료" 반영 · `user_profiles` INSERT → 새 회원 토스트 + 목록 5→6 · 수동 새로고침 · 30초 타이머 등록/해제/복귀 재조회. 가드 — 부관리자 차단 안내+ RPC 0회, SQL 미실행(PGRST202) 목록·상세 배너, 오류 안내.
+  - **H 댓글 권한 SQL · 힌트 · AI 위치 lookup · 마크다운 (verify_aifix.py · 83 passed)**: 정적 — `fix_moderator_comment_update.sql` pglast 20문 파싱·idempotent·꺾쇠 0개·UUID/service_role 0 · 권한 재부여(body/delete 유지) · moderator 정책 재보장 · `signal_comments_before_update()` 운영자 분기 선행 + 보호 컬럼 4종만 차단 + 일반 사용자 규칙 유지 · `.hint` block/inline CSS · `renderAIMarkdown`/`SIGNAL_SHARD_BASES`/`signalLookup`/`signal_region`. 데모 390px — `.hint` display block·code inline(147×15)·같은 줄·가로 넘침 0·모든 탭 `.hint` 정상 · 로컬 위치 답변(`sg-52113-caa378` → 전북 전주시 덕진구·송천동2가 1325-5·35.87503/127.12722·세병로·공유 링크)·없는 ID 정직 안내·샤드 1회 요청. 실서버(fake) — ID 없는 질문 shard 요청 0·`signalLookup:[]`·`signal_region`(대전 유성구/전북특별자치도 전주시 덕진구)·마크다운 strong 2·code 1·li 2·p 2·`**`/백틱 잔존 0·`<img onerror>` 미실행 · 위치 질문 jsDelivr 503 → raw 폴백 · `signalLookup` location/좌표/도로명/지번/shareUrl · 세션 캐시 추가 요청 0 · 없는 ID·레거시 `c-6435`(eco-legacy)·`api-seoul` 미지원 · Worker 503 폴백 위치 답변 · 전 호스트 실패 정직 안내. 라이브 — 배포 자산 == 배포 폴더·`ENABLE_DEMO_PREVIEW=false`·kakao 키 주입·에코시티 0 · 라이브 390px `.hint` 정상(캡처 ①) · 라이브 빌드에서 실제 샤드 조회(`sg-52113-caa378` found·35.87503/127.12722·전북 전주시 덕진구·송천동2가 1325-5·세병로) → AI 답변 굵은 글씨/불릿/코드 렌더(캡처 ②).
 
 ### 아직 확인/진행하지 않은 것
 - **SQL 미실행**: `supabase/admin_rls.sql` 실행과 박대원 님 계정 첫 관리자 등록은 승인 후 진행.
+- **`supabase/fix_moderator_comment_update.sql` 도 사용자 실행 대기(2027-01-02)**: 실서버 `permission denied for table signal_comments` 는 이 SQL 을 SQL Editor 에서 실행한 뒤에야 풀립니다. 파일은 idempotent 하며 꺾쇠 괄호 0개입니다. 실행 전에는 관리자 콘솔의 댓글 「숨김 처리/공개 복구/숨김 유지」가 실서버에서 계속 권한 오류를 내고, 실행 후 실기기에서 한 번 확인해야 합니다.
+- **실서버 Workers AI 의 실제 위치 답변 문장은 미확인**: 라이브 캡처②는 라이브 빌드 + fake 인증 + Worker 응답 목업이며, 요청 컨텍스트에 실제 공개 샤드 조회 결과(`signalLookup`)가 들어간 것까지만 검증했습니다. 실제 Workers AI(`llama-3.1-8b-instruct`)가 그 컨텍스트로 같은 위치를 답하는지는 사용자 실기기 질문으로 확인이 남아 있습니다. Worker 프롬프트는 수정하지 않았습니다(컨텍스트 문자열을 시스템 프롬프트에 그대로 붙임).
+- **공개 샤드 URL 주의**: `https://homy-ppd.github.io/kr-signal/data/shards/<code>.json` 은 GitHub Pages 빌드에 포함되지 않아 404 이며, 콘솔은 jsDelivr → raw.githubusercontent → GitHub Pages 순으로 조회합니다(실제 200 · CORS 허용 확인).
 - **`supabase/admin_users.sql` 도 미실행**: `admin_list_users()`·`admin_user_activity()`·`user_profiles` 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 `회원` 탭에 "admin_users.sql 적용 대기 중" 배너가 뜨고 다른 탭은 정상 동작합니다. 실행 후 실제 프로젝트에서 ① 가입 회원 목록에 이메일·닉네임·활동 건수가 맞게 나오는지 ② 회원 상세(수정·댓글·문의)와 실시간 갱신 ③ `auth.users` 트리거 부착 여부(권한 없으면 notice 후 건너뜀 — 신규 가입은 30초 자동 갱신으로 보임)를 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름만 검증).
 - **`supabase/allow_calibration_delete.sql`도 미실행**: 보정 삭제 DELETE 정책·`admin_delete_calibration` RPC 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 관리자 콘솔이 "보정 삭제 SQL 적용 후 사용할 수 있어요" 라고 안내합니다.
 - **Worker AI 배포 전**: `wrangler.toml [ai] binding = "AI"` + `POST /api/ai/admin` 은 아직 Cloudflare 에 배포하지 않았습니다. 배포 전에는 live 자유 질문도 "Workers AI 연결 대기 중 · 임시 규칙 응답" 배지와 함께 로컬 규칙으로 폴백합니다.
