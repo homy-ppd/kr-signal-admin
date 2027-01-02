@@ -395,6 +395,7 @@
       <section class="panel" id="panel-users" aria-label="회원 관리" hidden>
         <div id="usersReadonly" class="ro-banner" role="note" hidden>최고관리자만 열람할 수 있습니다 — 회원 목록과 활동 내역은 최고관리자(admin)만 볼 수 있어요.</div>
         <div id="usersPending" class="ro-banner" role="note" hidden></div>
+        <div id="usersTrustPending" class="ro-banner" role="note" hidden></div>
         <div id="usersToolbar" class="users-toolbar">
           <label class="users-search">
             <span class="sr-only">회원 검색</span>
@@ -500,7 +501,7 @@
 <div id="confirmBackdrop" class="confirm-backdrop" hidden></div>
 <div id="confirmModal" class="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" hidden>
   <div class="confirm-head">
-    <span class="confirm-badge">관리자 확인 필요 · AI 제안</span>
+    <span id="confirmBadge" class="confirm-badge">관리자 확인 필요 · AI 제안</span>
     <button id="confirmCloseBtn" class="icon-btn" type="button" aria-label="확인 창 닫기">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
     </button>
@@ -533,6 +534,7 @@
     </button>
   </div>
   <div class="ud-meta" id="udMeta"></div>
+  <div class="ud-trust" id="udTrust"></div>
   <div class="ud-tabs" id="udTabs" role="tablist" aria-label="활동 종류">
     <button class="ud-tab on" type="button" role="tab" aria-selected="true" data-ud="all">전체</button>
     <button class="ud-tab" type="button" role="tab" aria-selected="false" data-ud="edit">수정한 신호</button>

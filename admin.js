@@ -58,6 +58,16 @@
   var USER_SORT_LABEL = { recent_join: '최근 가입순', recent_signin: '최근 접속순', most_active: '활동 많은 순' };
   var USERS_PENDING_MSG = 'admin_users.sql 적용 대기 중 — Supabase SQL Editor에서 supabase/admin_users.sql을 실행하면 회원 목록이 표시돼요. 지금은 다른 탭이 정상 동작해요.';
   var USERS_ONLY_MSG = '최고관리자만 열람할 수 있습니다 — 회원 목록과 활동 내역은 최고관리자(admin)만 볼 수 있어요.';
+  /* 회원 신뢰 등급 — community_phase2.sql 의 user_profiles.trust_level (normal · trusted · caution)
+     · 최고관리자만 [회원] 상세에서 변경(admin_set_trust_level RPC · 확인 모달 거침). 부관리자는 읽기 전용 배지만.
+     · 승급 후보 = 아직 일반(normal)이면서 보정 5건 이상 또는 다른 회원 추천 3명 이상.
+     · SQL 미적용 시에는 배지만 기본값(일반)으로 두고 "community_phase2.sql 적용 후 등급을 변경할 수 있어요" 안내만 띄웁니다. */
+  var TRUST_LEVEL_LABEL = { normal: '일반', trusted: '✓ 신뢰 회원', caution: '주의' };
+  var TRUST_SHORT_LABEL = { normal: '일반', trusted: '✓ 신뢰', caution: '주의' };
+  var TRUST_NOTE_MAX = 120;
+  var TRUST_PROMOTE_EDITS = 5;
+  var TRUST_PROMOTE_ENDORSEMENTS = 3;
+  var TRUST_SQL_MSG = 'community_phase2.sql 적용 후 등급을 변경할 수 있어요';
   var TYPE_LABEL = { crosswalk: '횡단보도', signal: '교차로', osm: 'OSM' };
   var HIST_LABEL = { add: '추가', edit: '수정', delete: '삭제', restore: '복구', undo: '되돌리기' };
   var UNDO_KIND = { add: '추가', edit: '수정', delete: '삭제' };
@@ -108,8 +118,11 @@
     users: {
       list: [], loaded: false, loading: false, error: '', pending: false,
       query: '', sort: 'recent_join', lastAt: 0, pollTimer: null, reloadTimer: null,
-      selectedId: null, detail: null, detailOpen: false, detailLoading: false, detailError: '', detailPending: false, detailTab: 'all', demoDetail: null
+      selectedId: null, detail: null, detailOpen: false, detailLoading: false, detailError: '', detailPending: false, detailTab: 'all', demoDetail: null,
+      trustPending: false, trustLoaded: false, trustLoading: false
     },
+    trustMap: {},       // user_id → { trust_level, trust_note, trust_updated_at, endorsement_count, invite_count }
+    trustEdit: { uid: '', level: 'normal', note: '', busy: false, dirty: false, error: '', msg: '' },
     regions: { codes: FEATURED_DEFAULT.slice(), saved: FEATURED_DEFAULT.slice(), loaded: false, loading: false, error: '', msg: '', busy: false, query: '', updatedAt: '', updatedBy: '', dirty: false },
     api: {
       running: false, gen: 0, timer: null, ticker: null, busy: false, pending: false,
@@ -700,8 +713,43 @@
       role: role,
       edit_count: Math.max(0, Number(raw.edit_count) || 0),
       comment_count: Math.max(0, Number(raw.comment_count) || 0),
-      ticket_count: Math.max(0, Number(raw.ticket_count) || 0)
+      ticket_count: Math.max(0, Number(raw.ticket_count) || 0),
+      trust_level: normalizeTrustLevel(raw.trust_level),
+      trust_note: raw.trust_note ? String(raw.trust_note).slice(0, TRUST_NOTE_MAX) : '',
+      trust_updated_at: raw.trust_updated_at ? String(raw.trust_updated_at) : '',
+      endorsement_count: Math.max(0, Number(raw.endorsement_count) || 0),
+      invite_count: Math.max(0, Number(raw.invite_count) || 0)
     };
+  }
+  function normalizeTrustLevel(v) {
+    var s = String(v || '').trim().toLowerCase();
+    return (s === 'trusted' || s === 'caution') ? s : 'normal';
+  }
+  function trustLabel(level) { return TRUST_LEVEL_LABEL[normalizeTrustLevel(level)] || TRUST_LEVEL_LABEL.normal; }
+  function trustShortLabel(level) { return TRUST_SHORT_LABEL[normalizeTrustLevel(level)] || TRUST_SHORT_LABEL.normal; }
+  function isPromotionCandidate(u) {
+    if (!u) return false;
+    if (normalizeTrustLevel(u.trust_level) !== 'normal') return false;
+    return (Number(u.edit_count) || 0) >= TRUST_PROMOTE_EDITS || (Number(u.endorsement_count) || 0) >= TRUST_PROMOTE_ENDORSEMENTS;
+  }
+  function trustBadgeEl(level, opts) {
+    opts = opts || {};
+    var lv = normalizeTrustLevel(level);
+    return el('span', {
+      class: 'trust-badge trust-' + lv + (opts.cls ? ' ' + opts.cls : ''),
+      text: opts.short ? trustShortLabel(lv) : trustLabel(lv),
+      attrs: { title: '신뢰 등급 · ' + trustLabel(lv) }
+    });
+  }
+  function trustPromoteBadgeEl(cls) {
+    return el('span', {
+      class: 'trust-promote' + (cls ? ' ' + cls : ''), text: '승급 후보',
+      attrs: { title: '아직 일반 등급 · 보정 ' + TRUST_PROMOTE_EDITS + '건 이상 또는 추천 ' + TRUST_PROMOTE_ENDORSEMENTS + '명 이상' }
+    });
+  }
+  function isTrustSqlError(err) {
+    var c = String((err && err.code) || '');
+    return c === 'PGRST202' || c === '42883' || c === '42703' || c === '42501' || c === 'PGRST204' || c === '42P01' || c === 'PGRST205' || Number(err && err.status) === 404;
   }
   function normalizeUserActivity(raw) {
     raw = raw || {};
@@ -1832,10 +1880,12 @@
       var conf = confirmOf(e);
       var cm = confidenceMeta(conf);
       var cycle = Number(e.green_sec || 0) + Number(e.warn_sec || 0) + Number(e.red_sec || 0);
+      var eTrust = trustLevelForUid(e.editor_id);
       var kids = [];
       kids.push(el('div', { class: 'ec-head' }, [
         el('span', { class: 'avatar a' + (hashCode(e.editor_nick) % 5), text: firstChar(e.editor_nick) }),
         el('b', { class: 'ec-nick', text: e.editor_nick || '이웃' }),
+        eTrust !== 'normal' ? trustBadgeEl(eTrust, { short: true, cls: 'ec-trust' }) : null,
         el('button', {
           class: 'sig-chip', type: 'button', dataset: { copy: e.signal_id }, attrs: { title: '신호 ID 복사' },
           on: { click: function () { copyText(e.signal_id, '신호 ID가 복사됐어요 · ' + e.signal_id); } }
@@ -2994,7 +3044,7 @@
     return State.comments.find(function (c) { return String(c.comment_id) === m[1]; }) || null;
   }
   function suggestAIActions(text, question, solve) {
-    if (isTrustRuleQuestion(question)) return TRUST_RULE_ACTIONS.slice();
+    if (isTrustRuleQuestion(question)) return buildTrustResponse(question).actions.slice();
     var src = String(text || '') + '\n' + String(question || '');
     var out = [], seen = {};
     function add(a) {
@@ -3056,11 +3106,13 @@
   function applyAIActionPostProcess(spec) {
     var q = spec.question != null ? String(spec.question) : String(AI.lastQuestion || '');
     if (isTrustRuleQuestion(q)) {
-      /* 회원 신뢰 등급·승인 같은 없는 기능 질문 — 환각 안내를 버리고 정직한 안내 + 실제 탭 버튼만 붙인다. */
-      spec.lead = TRUST_RULE_LEAD;
+      /* 회원 신뢰 등급 질문·변경 요청 — Workers AI 답변이 아니라 실제 콘솔 기능 기준으로 다시 씁니다. */
+      var trSpec = buildTrustResponse(q);
+      spec.lead = trSpec.lead;
       spec.lines = [];
       spec.draft = '';
-      spec.actions = TRUST_RULE_ACTIONS.slice();
+      spec.actions = trSpec.actions.slice();
+      spec.skipAutoActions = true;
       return spec;
     }
     if (spec.draftTicket) AI.lastDraftTicket = String(spec.draftTicket);
@@ -3169,25 +3221,105 @@
   /* 관리자 콘솔 실제 탭(화면에 보이는 이름) — AI 가 없는 탭(예: 「신호 검색」)을 지어내지 않도록 컨텍스트에 싣는다. */
   var AI_TAB_LABELS = ['문의·제보', '댓글·신고', '최근 보정', '지도·신호', '통계·잠금', '회원', '운영진', '주요 지역'];
   var AI_TABS_NOTE = '관리자 콘솔의 실제 탭은 availableTabs 8개뿐입니다. availableTabs 에 없는 탭 이름(예: 신호 검색)을 절대 지어내지 마세요. 신호 유형(보행/차량)·출처·좌표는 signalLookup 필드로 답하세요.';
-  /* 탭별 실제 가능/불가능 기능 목록 — Worker AI 컨텍스트에 그대로 들어가 없는 기능(회원 신뢰 등급설정 등) 환각을 막는다. */
+  /* 탭별 실제 가능/불가능 기능 목록 — Worker AI 컨텍스트에 그대로 들어가 없는 기능(회원 승인 등) 환각을 막는다. */
   var AI_TAB_CAPABILITIES = {
     '문의·제보': '문의 목록 · 유형/상태 필터 · 운영팀 답장 작성/수정 · 답장+완료 처리 · 상태 변경(접수/처리 중/완료/종료) · 신호 위치 보기',
     '댓글·신고': '검토 대기 댓글 목록 · 신고 사유 확인 · 공개 복구 · 숨김 유지 · 검토 대기로 숨김',
-    '최근 보정': '보정 내역 확인 · 이상값 점검(범위 밖 경고) · 신뢰도(확인 수) 표시 · 보정 삭제(원본 기본값 복원 · 감사 로그)',
+    '최근 보정': '보정 내역 확인 · 이상값 점검(범위 밖 경고) · 신뢰도(확인 수) 표시 · 작성자 신뢰 배지(✓ 신뢰/주의) · 보정 삭제(원본 기본값 복원 · 감사 로그)',
     '지도·신호': '신호등 추가/수정/소프트 삭제/복구 · 되돌리기 · 변경 이력(감사 로그) · 공유 보정 삭제',
     '통계·잠금': '시도별 커버리지 · 잠금 접두사/ID 현황 (읽기 전용)',
-    '회원': '가입 회원 목록 · 이메일 · 닉네임 · 가입일 · 최근 접속 · 활동 건수 · 활동 내역(수정/댓글/문의) 열람 전용 (최고관리자 전용). 회원 신뢰 등급 · 승인 · 권한 변경 · 수정 이력 설정 같은 편집 UI 없음',
+    '회원': '회원 목록·이메일·닉네임·활동 내역 열람 및 최고관리자의 신뢰 등급(일반/신뢰/주의) 변경 가능',
     '운영진': '부관리자 이메일 초대 · 대기 초대 삭제 · 부관리자 해제 (최고관리자 전용)',
     '주요 지역': '상단 지역 칩 · 전국 현황 주요 지역 순서 편집/저장'
   };
-  var AI_CAPS_NOTE = 'tabCapabilities 는 관리자 콘솔의 실제 기능 전부입니다. 여기에 없는 기능(예: 회원 신뢰 등급/신뢰도 변경, 회원 승인, 회원 수정 이력 설정, 신호 검색 탭)은 존재하지 않으므로 절대 안내하거나 지어내지 마세요. 회원 신뢰 등급/승인/수정 권한 요청에는 "현재 콘솔에는 별도의 회원 신뢰 등급 설정 기능이 아직 없어요"라고 정직히 답하고, 실제 가능한 것(회원 탭 활동 내역 열람 · 최근 보정 탭 보정 확인/이상값 점검/보정 삭제)과 사용 가능한 버튼만 안내하세요.';
-  var TRUST_RULE_LEAD = '현재 콘솔에는 별도의 \'회원 신뢰 등급\' 설정 기능이 아직 없어요.\n회원 탭은 가입 회원 목록·이메일·닉네임·가입일·활동 내역(수정·댓글·문의) 열람 전용이고, 신뢰 등급이나 권한을 바꾸는 UI는 없어요.\n보정 값 확인·이상값 점검·보정 삭제는 「최근 보정」 탭에서 할 수 있어요.';
-  var TRUST_RULE_ACTIONS = [
-    { label: '회원 탭 열기', act: 'goto:users', kind: 'go', title: '회원 탭 — 가입 회원 목록·활동 내역 열람' },
-    { label: '보정·이력 탭 열기', act: 'goto:edits', kind: 'go', title: '최근 보정 탭 — 보정 내역 확인·이상값 점검·보정 삭제' }
-  ];
+  var AI_CAPS_NOTE = 'tabCapabilities 는 관리자 콘솔의 실제 기능 전부입니다. 여기에 없는 기능(예: 회원 승인, 회원 수정 이력 설정, 신호 검색 탭)은 존재하지 않으므로 절대 안내하거나 지어내지 마세요. 최고관리자는 [회원] 탭의 회원 상세에서 신뢰 등급(일반/신뢰/주의)을 변경할 수 있고, AI는 [신뢰 회원으로 변경] 확인 버튼으로 제안만 합니다(클릭·모달 확인 후 admin_set_trust_level RPC).';
+  /* ── 회원 신뢰 등급 질문·변경 요청 (데모·실서버 공통) ──
+     · "OO 신뢰 가능으로 바꿔" / "OO 신뢰 회원으로 올려줘" → 해당 닉네임 회원을 찾아
+       [신뢰 회원으로 변경](확인 모달 → admin_set_trust_level RPC) · [회원 탭 열기] 버튼을 제안합니다.
+     · 못 찾으면 [회원 탭 열기] 안내만. AI 가 직접 RPC 를 부르지는 않습니다. */
   function isTrustRuleQuestion(q) {
-    return /(신뢰\s*(?:가능|등급|도)|회원.{0,12}(?:신뢰|등급|승인)|수정\s*사항.{0,12}(?:신뢰|등급|승인)|등급\s*(?:을|를)?\s*(?:바꿔|변경|올려|설정)|(?:회원|수정).{0,10}승인)/.test(String(q || ''));
+    return /(신뢰\s*(?:가능|회원|등급|도)|회원.{0,12}(?:신뢰|등급|승인)|수정\s*사항.{0,12}(?:신뢰|등급|승인)|등급\s*(?:을|를)?\s*(?:바꿔|변경|올려|설정)|(?:회원|수정).{0,10}승인|신뢰\s*(?:로|으로)?\s*(?:올려|바꿔|변경|승급)|주의\s*(?:로|으로)\s*(?:바꿔|변경|내려|내림|강등|해))/.test(String(q || ''));
+  }
+  function isTrustChangeRequest(q) {
+    var s = String(q || '');
+    if (!isTrustRuleQuestion(s)) return false;
+    return /(?:바꿔|올려|내려|승급|강등|설정해|변경해|해\s*줘|해줘|해\s*버려|(?:으로|로)\s*(?:바꿔|변경|올려|해))/.test(s);
+  }
+  function parseTrustTargetLevel(q) {
+    var s = String(q || '');
+    if (/주의/.test(s)) return 'caution';
+    if (/일반\s*(?:으로|로)?\s*(?:바꿔|변경|내려|돌려|해)/.test(s)) return 'normal';
+    return 'trusted';
+  }
+  function trustQueryCandidate(q) {
+    var s = String(q || '');
+    var cut = s.search(/(?:수정\s*사항|신뢰\s*(?:회원|가능|등급|도)|회원|등급|승급|주의|일반)/);
+    var head = cut > 0 ? s.slice(0, cut) : s;
+    head = head.replace(/["'`“”‘’<>()\[\]]/g, ' ').replace(/(?:님|을|를|이|가|은|는|도|좀|에게|한테)\s*$/g, '').trim();
+    var parts = head.split(/\s+/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : '';
+  }
+  function findTrustTargetUser(q) {
+    var s = String(q || '').toLowerCase();
+    var list = (State.users && State.users.list) || [];
+    var best = null, bestLen = 0;
+    list.forEach(function (u) {
+      var nick = String(u.nickname || '').trim().toLowerCase();
+      if (nick.length >= 2 && s.indexOf(nick) >= 0 && nick.length > bestLen) { best = u; bestLen = nick.length; }
+      var em = String(u.email || '').trim().toLowerCase();
+      if (em.length >= 3 && s.indexOf(em) >= 0 && em.length > bestLen) { best = u; bestLen = em.length; }
+    });
+    return best;
+  }
+  function buildTrustResponse(q) {
+    var s = String(q || '');
+    if (!isTrustChangeRequest(s)) {
+      return {
+        lead: '최고관리자(admin)는 [회원] 탭의 회원 상세에서 신뢰 등급을 바꿀 수 있어요 — 일반 / ✓ 신뢰 회원 / 주의.\n'
+          + '· 승급 후보 = 아직 일반 등급이면서 보정 ' + TRUST_PROMOTE_EDITS + '건 이상 또는 다른 회원 추천 ' + TRUST_PROMOTE_ENDORSEMENTS + '명 이상인 회원\n'
+          + '· 등급을 바꾸면 [최근 보정] 카드의 작성자 옆에 ✓ 신뢰 / 주의 배지가 바로 표시돼요.\n'
+          + '예: "유성구러버 신뢰 회원으로 올려줘"',
+        skipAutoActions: true,
+        actions: [{ label: '회원 탭 열기', act: 'goto:users', kind: 'go', title: '회원 탭 — 신뢰 등급 변경·승급 후보 확인' }]
+      };
+    }
+    var lv = parseTrustTargetLevel(s);
+    var actionLabel = lv === 'caution' ? '주의로 변경' : lv === 'normal' ? '일반으로 변경' : '신뢰 회원으로 변경';
+    if (!canEditTrust()) {
+      return {
+        lead: '신뢰 등급 변경은 최고관리자(admin)만 할 수 있어요. 지금은 ' + (ROLE_LABEL[State.role] || State.role || '관리자') + ' 권한이에요.',
+        skipAutoActions: true,
+        actions: [{ label: '회원 탭 열기', act: 'goto:users', kind: 'go' }]
+      };
+    }
+    var target = findTrustTargetUser(s);
+    if (!target) {
+      var cand = trustQueryCandidate(s);
+      var lead;
+      if (cand && cand.length >= 2 && !/(신뢰|가능|회원|등급|올려|바꿔|해줘|해|줘|좀|으로|로|수정사항|수정)/.test(cand)) {
+        lead = '「' + cand + '」 닉네임과 일치하는 회원을 찾지 못했어요.\n[회원 탭 열기]에서 닉네임·이메일로 검색해 등급을 바꿀 수 있어요.';
+      } else {
+        lead = '어느 회원을 바꿀지 닉네임을 함께 알려 주세요 · 예: "유성구러버 신뢰 회원으로 올려줘"\n[회원 탭 열기]에서 직접 고를 수도 있어요.';
+      }
+      return { lead: lead, skipAutoActions: true, actions: [{ label: '회원 탭 열기', act: 'goto:users', kind: 'go' }] };
+    }
+    var prev = normalizeTrustLevel(target.trust_level);
+    if (prev === lv) {
+      return {
+        lead: '「' + (target.nickname || '회원') + '」 회원은 이미 [' + trustLabel(lv) + '] 등급이에요. 다른 등급으로 바꾸려면 [회원 탭 열기]에서 회원 상세를 열어 주세요.',
+        skipAutoActions: true,
+        actions: [{ label: '회원 탭 열기', act: 'goto:users', kind: 'go' }]
+      };
+    }
+    return {
+      lead: '「' + (target.nickname || '회원') + '」 회원을 [' + trustLabel(prev) + '] → [' + trustLabel(lv) + '](으)로 바꿀 수 있어요.\n'
+        + '아래 [' + actionLabel + '] 버튼을 누르면 확인 모달이 뜨고, [확인 후 실행]을 눌러야 저장돼요 (admin_set_trust_level).',
+      skipAutoActions: true,
+      actions: [
+        { label: actionLabel, act: 'trustLevel:' + target.user_id + ':' + lv, confirm: true, kind: 'exec', title: '「' + (target.nickname || '회원') + '」 신뢰 등급을 [' + trustLabel(prev) + '] → [' + trustLabel(lv) + '](으)로 변경 · 확인 후 실행' },
+        { label: '회원 탭 열기', act: 'goto:users', kind: 'go' }
+      ]
+    };
   }
   var SIGNAL_LOOKUP_NOTE = '질문(또는 직전 대화의 「이 신호」·「그거」)에 나온 신호 ID를 초록불 지도 공개 데이터에서 조회한 결과입니다. signalLookup[i]의 found=true 항목은 id·kind·source·signalTypeLabel·hasPedSignal·pedSignalLabel·hasVehicleSignal·isVehicleOnly·vehicleSignalCount·pedestrianSignalCount·features·officialTime·greenSec·redSec·coordNote·location·shareUrl·baseDate 를 그대로 근거로 답하세요. 「보행자 신호등이야, 아님 자동차 신호등이야?」 질문은 signalTypeLabel·hasPedSignal·isVehicleOnly 로 바로 답하세요(isVehicleOnly=true 면 차량 신호등 전용, hasPedSignal=true·pedSignalLabel=있음 이면 보행신호등이 포함된 지점). 출처·좌표 오차 질문은 source·coordNote 로 답하세요(표준데이터는 지번 주소 기준이라 건물 쪽으로 오차 가능, OSM·T-GIS 는 실제 도로·신호등 노드 좌표). found=false 이면 그 사유만 솔직히 말하고 위치·유형을 추측하지 마세요. availableTabs 에 없는 탭(특히 「신호 검색」)이나 없는 버튼을 안내하지 말고, 신호 유형·출처·좌표는 이미 signalLookup 에 있으니 「다른 탭에서 확인하세요」라고 안내하지 마세요.';
   /* 신호 행 디코더가 쓰는 출처·좌표 정확도 문구 (초록불 지도 앱 parseShard·전국 데이터 빌드 기준) */
@@ -3635,8 +3767,13 @@
     if (res.ok) {
       AI.lastMode = 'ai';
       var finalAnswer = res.answer;
-      if (isTrustRuleQuestion(q)) finalAnswer = TRUST_RULE_LEAD;
-      else if ((isSolveRequest(q) || isAIRefusalAnswer(res.answer)) && finalAnswer.indexOf(AI_EXEC_NOTE) < 0) {
+      if (isTrustRuleQuestion(q)) {
+        var trSpec0 = buildTrustResponse(q);
+        rememberAIHistory(q, trSpec0.lead);
+        pushAIBot({ lead: trSpec0.lead, actions: trSpec0.actions.slice(), badge: AI_BADGE, badgeKind: 'lg-ai', locations: aiFoundLocations(lookups), question: String(q || ''), skipAutoActions: true });
+        return;
+      }
+      if ((isSolveRequest(q) || isAIRefusalAnswer(res.answer)) && finalAnswer.indexOf(AI_EXEC_NOTE) < 0) {
         finalAnswer = String(finalAnswer).replace(/\s+$/, '') + '\n\n' + AI_EXEC_NOTE;
       }
       rememberAIHistory(q, finalAnswer);
@@ -3733,10 +3870,6 @@
       actions: actions
     };
   }
-  /* 회원 신뢰 등급·승인 같은 없는 기능 질문 — 정직한 안내 + 실제 탭 버튼만 */
-  function buildTrustRuleResponse() {
-    return { lead: TRUST_RULE_LEAD, skipAutoActions: true, actions: TRUST_RULE_ACTIONS.slice() };
-  }
   function buildAPILocalResponse() {
     var actions = [{ label: 'API 상태 다시 체크', act: 'apiRecheck', kind: 'run' }, { label: '통계·잠금 탭 열기', act: 'goto:stats', kind: 'go' }];
     if (State.mode === 'live' && State.api.lastAt) {
@@ -3810,6 +3943,8 @@
       confirmLabel: spec.confirmLabel || '확인 후 실행',
       run: typeof spec.run === 'function' ? spec.run : null
     };
+    var badgeEl = $('confirmBadge');
+    if (badgeEl) badgeEl.textContent = spec.badge || '관리자 확인 필요 · AI 제안';
     $('confirmTitle').textContent = State.proposal.title;
     $('confirmDesc').textContent = State.proposal.desc;
     var box = $('confirmDetails'); box.textContent = '';
@@ -4097,7 +4232,7 @@
   function answerAIFree(q, opts, lookups) {
     AI.lastQuestion = String(q || '');
     if (lookups && lookups.length) { pushLocalBot(buildSignalLocationResponse(lookups, q), opts); return; }
-    if (isTrustRuleQuestion(q)) { pushLocalBot(buildTrustRuleResponse(), opts); return; }
+    if (isTrustRuleQuestion(q)) { pushLocalBot(buildTrustResponse(q), opts); return; }
     if (isSolveRequest(q) && !/되돌|undo|이력/i.test(q)) { pushLocalBot(buildSolveResponse(), opts); return; }
     if (/(API|api|Worker|워커|헬스|health|연동\s*(?:지연|오류|상태)|실시간\s*공공|모니터)/.test(q)) { pushLocalBot(buildAPILocalResponse(), opts); return; }
     if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushLocalBot(buildSummaryResponse(), opts); return; }
@@ -4185,6 +4320,40 @@
             pushAIBot({ skipAutoActions: true, lead: '댓글 #' + commentId + '을(를) [' + actionLabel + '] 했어요.', actions: [{ label: '댓글·신고 탭 열기', act: 'goto:comments' }] });
           } else {
             pushAIBot({ skipAutoActions: true, lead: '댓글 #' + commentId + '을(를) [' + actionLabel + '] 하지 못했어요. 댓글·신고 탭에서 다시 확인해 주세요.' });
+          }
+        });
+      }
+    });
+  }
+  /* AI [신뢰 회원으로 변경] — 클릭해야만 확인 모달이 뜨고, [확인 후 실행]을 눌러야 admin_set_trust_level RPC 가 호출됩니다. */
+  function proposeAITrustLevel(uid, level) {
+    if (State.mode === 'gate') return;
+    if (!canEditTrust()) { toast('최고관리자(admin)만 신뢰 등급을 변경할 수 있어요.', 'warn'); return; }
+    var u = findUser(uid);
+    if (!u) { toast('대상 회원을 찾을 수 없어요 · ' + shortUid(uid), 'warn'); return; }
+    var lv = normalizeTrustLevel(level);
+    var prev = normalizeTrustLevel(u.trust_level);
+    if (prev === lv) { toast('이미 [' + trustLabel(lv) + '] 등급이에요', 'info'); return; }
+    var actionLabel = lv === 'caution' ? '주의로 변경' : lv === 'normal' ? '일반으로 변경' : '신뢰 회원으로 변경';
+    openConfirmModal({
+      kind: 'ai-trust-level',
+      badge: '관리자 확인 필요 · AI 제안',
+      title: '신뢰 등급 변경 확인 (AI 제안)',
+      desc: '작업 도우미 AI가 「' + (u.nickname || '회원') + '」 회원의 신뢰 등급을 [' + trustLabel(prev) + '] → [' + trustLabel(lv) + '](으)로 바꿀 것을 제안했어요. 아직 바뀌지 않았어요. [확인 후 실행]을 누르면 적용돼요.',
+      lines: [
+        { dot: 'amber', text: '대상 · ' + (u.nickname || '회원') + ' · ' + (u.email || '이메일 정보 없음') + ' · 추천 ' + fmtNum(u.endorsement_count) + ' · 초대 ' + fmtNum(u.invite_count) },
+        { dot: 'blue', text: '변경 · [' + trustLabel(prev) + '] → [' + trustLabel(lv) + ']' },
+        { dot: 'green', text: '저장 · admin_set_trust_level RPC · 회원 탭 배지와 최근 보정 카드에 바로 반영' }
+      ],
+      confirmLabel: '확인 후 실행 (' + actionLabel + ')',
+      run: function () {
+        Promise.resolve(saveTrustLevel(u.user_id, lv, u.trust_note || '')).then(function (r) {
+          var nu = findUser(uid);
+          if (r && r.ok && nu && normalizeTrustLevel(nu.trust_level) === lv) {
+            pushAIBot({ skipAutoActions: true, lead: '「' + (nu.nickname || '회원') + '」 회원을 [' + trustLabel(lv) + '] 등급으로 변경했어요.', actions: [{ label: '회원 탭 열기', act: 'goto:users' }] });
+          } else {
+            var why = (r && r.error) || '권한 또는 네트워크 오류';
+            pushAIBot({ skipAutoActions: true, lead: '신뢰 등급을 변경하지 못했어요 · ' + why + '\n회원 탭에서 다시 확인해 주세요.', actions: [{ label: '회원 탭 열기', act: 'goto:users' }] });
           }
         });
       }
@@ -4300,6 +4469,7 @@
       return;
     }
     if (act.indexOf('sendDraft:') === 0) { proposeAISendDraft(act.slice(10)); return; }
+    if (act.indexOf('trustLevel:') === 0) { var tl = act.split(':'); proposeAITrustLevel(tl[1], tl[2]); return; }
     if (act === 'apiRecheck') { runAIAPICheck(); return; }
     switch (act) {
       case 'summary': case 'anomaly': case 'draft': case 'undo': runQuick(act); break;
@@ -4389,6 +4559,194 @@
     return /admin_list_users|admin_user_activity|could not find the function|function .* does not exist/i.test(m);
   }
 
+  /* ── 회원 신뢰 등급 (community_phase2.sql) ────────────────────────────────
+     · user_profiles 의 trust_level · trust_note · trust_updated_at · referred_by 와
+       trust_endorsements.target_user_id 를 최고관리자만 읽어 State.trustMap 에 모읍니다.
+     · admin_list_users 가 trust_level·endorsement_count·invite_count 를 함께 돌려주면 그 값도 삽니다.
+     · SQL 미적용(42703·PGRST202·42883·42501 등)이면 조용히 trustPending 만 켜고 회원 탭은 그대로 동작합니다. */
+  function canEditTrust() { return State.mode === 'demo' || (State.mode === 'live' && State.role === 'admin'); }
+  function trustLevelForUid(uid) {
+    var id = String(uid || '');
+    if (!id) return 'normal';
+    var m = State.trustMap && State.trustMap[id];
+    if (m) return normalizeTrustLevel(m.trust_level);
+    var u = findUser(id);
+    return u ? normalizeTrustLevel(u.trust_level) : 'normal';
+  }
+  function renderTrustDependent() {
+    if (State.tab === 'users') { renderUsers(); if (State.users.detailOpen) renderUserDrawer(); }
+    if (State.tab === 'edits') renderEdits();
+  }
+  function applyTrustMetaToUsers() {
+    (State.users.list || []).forEach(function (u) {
+      var m = State.trustMap ? State.trustMap[String(u.user_id)] : null;
+      if (!m) return;
+      if (m.trust_level != null) u.trust_level = normalizeTrustLevel(m.trust_level);
+      if (m.trust_note != null) u.trust_note = String(m.trust_note).slice(0, TRUST_NOTE_MAX);
+      if (m.trust_updated_at != null) u.trust_updated_at = String(m.trust_updated_at || '');
+      if (m.invite_count != null) u.invite_count = Math.max(0, Number(m.invite_count) || 0);
+      if (m.endorsement_count != null) u.endorsement_count = Math.max(0, Number(m.endorsement_count) || 0);
+    });
+  }
+  async function loadTrustMeta(silent) {
+    var U = State.users;
+    if (State.mode !== 'live' || !State.sb || State.role !== 'admin') return;
+    if (U.trustLoading) return;
+    U.trustLoading = true;
+    var p1 = null, p2 = null;
+    try { p1 = await State.sb.from('user_profiles').select('user_id,trust_level,trust_note,trust_updated_at,referred_by').limit(2000); }
+    catch (e) { p1 = { error: e }; }
+    try { p2 = await State.sb.from('trust_endorsements').select('target_user_id').limit(5000); }
+    catch (e) { p2 = { error: e }; }
+    U.trustLoading = false;
+    if (State.mode !== 'live' || !State.sb || State.role !== 'admin') return;
+    if (p1 && p1.error) {
+      if (isExpiredError(p1.error)) { handleSessionExpired(); return; }
+      U.trustLoaded = true;
+      if (isTrustSqlError(p1.error)) {
+        U.trustPending = true;
+        State.trustMap = {};
+        applyTrustMetaToUsers();
+        renderTrustDependent();
+      }
+      return;
+    }
+    var map = {}, invCount = {}, endCount = {};
+    var rows = Array.isArray(p1 && p1.data) ? p1.data : [];
+    rows.forEach(function (r) {
+      var uid = String((r && r.user_id) || '');
+      if (!uid) return;
+      map[uid] = {
+        trust_level: normalizeTrustLevel(r.trust_level),
+        trust_note: r.trust_note ? String(r.trust_note).slice(0, TRUST_NOTE_MAX) : '',
+        trust_updated_at: r.trust_updated_at ? String(r.trust_updated_at) : '',
+        endorsement_count: null,
+        invite_count: 0
+      };
+      if (r.referred_by) { var ref = String(r.referred_by); invCount[ref] = (invCount[ref] || 0) + 1; }
+    });
+    Object.keys(map).forEach(function (uid) { map[uid].invite_count = invCount[uid] || 0; });
+    if (p2 && !p2.error && Array.isArray(p2.data)) {
+      p2.data.forEach(function (r) {
+        var t = String((r && r.target_user_id) || '');
+        if (t) endCount[t] = (endCount[t] || 0) + 1;
+      });
+      Object.keys(map).forEach(function (uid) { map[uid].endorsement_count = endCount[uid] || 0; });
+    }
+    State.trustMap = map;
+    U.trustLoaded = true;
+    U.trustPending = false;
+    applyTrustMetaToUsers();
+    renderTrustDependent();
+  }
+  function applyTrustChange(uid, lv, note, iso) {
+    var id = String(uid || '');
+    if (!id) return;
+    var lvl = normalizeTrustLevel(lv);
+    var nt = String(note == null ? '' : note).trim().slice(0, TRUST_NOTE_MAX);
+    if (!State.trustMap) State.trustMap = {};
+    var m = State.trustMap[id] || (State.trustMap[id] = { trust_level: 'normal', trust_note: '', trust_updated_at: '', endorsement_count: null, invite_count: 0 });
+    m.trust_level = lvl; m.trust_note = nt; m.trust_updated_at = iso || new Date().toISOString();
+    var u = findUser(id);
+    if (u) { u.trust_level = lvl; u.trust_note = nt; u.trust_updated_at = m.trust_updated_at; }
+    var te = State.trustEdit;
+    if (te && te.uid === id) { te.level = lvl; te.note = nt; te.dirty = false; }
+    if (State.tab === 'users') { renderUsers(); if (State.users.detailOpen) renderUserDrawer(); }
+    if (State.tab === 'edits') renderEdits();
+  }
+  /* 확인 모달의 [등급 저장] 뒤에만 호출됩니다. 데모는 즉시 반영, 실서버는 admin_set_trust_level RPC. */
+  async function saveTrustLevel(uid, level, note) {
+    var id = String(uid || '');
+    var lv = normalizeTrustLevel(level);
+    var nt = String(note == null ? '' : note).trim().slice(0, TRUST_NOTE_MAX);
+    var te = State.trustEdit;
+    var mine = (te && te.uid === id) ? te : null;
+    if (!id) return { ok: false, error: '대상 회원을 찾을 수 없어요', pending: false };
+    if (!canEditTrust()) {
+      var only = '최고관리자(admin)만 신뢰 등급을 변경할 수 있어요.';
+      if (mine) mine.error = only;
+      toast(only, 'warn');
+      return { ok: false, error: only, pending: false };
+    }
+    if (State.mode === 'demo') {
+      if (mine) { mine.busy = false; mine.error = ''; mine.msg = ''; }
+      applyTrustChange(id, lv, nt, new Date().toISOString());
+      if (mine) { mine.error = ''; mine.msg = '등급을 저장했어요 · ' + trustLabel(lv) + ' · 데모(서버 미전송)'; }
+      var du = findUser(id);
+      toast('신뢰 등급을 저장했어요 · ' + ((du && du.nickname) || '회원') + ' → ' + trustLabel(lv) + ' · 데모(서버 미전송)', 'ok');
+      if (State.tab === 'users') { renderUsers(); if (State.users.detailOpen) renderUserDrawer(); }
+      return { ok: true, error: '', pending: false };
+    }
+    if (State.mode !== 'live' || !State.sb) return { ok: false, error: '연결되지 않았어요', pending: false };
+    if (mine) { mine.busy = true; mine.error = ''; mine.msg = ''; }
+    renderTrustDependent();
+    var res = null;
+    try { res = await State.sb.rpc('admin_set_trust_level', { p_user_id: id, p_level: lv, p_note: nt || null }); }
+    catch (e) { res = { error: e }; }
+    if (mine) mine.busy = false;
+    var err = res && res.error;
+    if (err) {
+      if (isExpiredError(err)) { handleSessionExpired(); return { ok: false, error: '세션이 만료됐어요', pending: false }; }
+      var sqlPending = isTrustSqlError(err);
+      var msg = sqlPending ? TRUST_SQL_MSG : ('신뢰 등급을 저장하지 못했어요 · ' + (err.message || err.code || '오류'));
+      if (sqlPending) {
+        State.users.trustPending = true;
+        if (mine) { mine.error = TRUST_SQL_MSG; mine.msg = ''; }
+        toast(TRUST_SQL_MSG, 'warn');
+      } else {
+        if (mine) { mine.error = msg; mine.msg = ''; }
+        toast(msg, 'err');
+      }
+      renderTrustDependent();
+      return { ok: false, error: msg, pending: sqlPending };
+    }
+    applyTrustChange(id, lv, nt, new Date().toISOString());
+    if (mine) { mine.error = ''; mine.msg = '등급을 저장했어요 · ' + trustLabel(lv); }
+    var u = findUser(id);
+    toast('신뢰 등급을 저장했어요 · ' + ((u && u.nickname) || '회원') + ' → ' + trustLabel(lv), 'ok');
+    renderTrustDependent();
+    return { ok: true, error: '', pending: false };
+  }
+  function proposeTrustLevelSave(u, level, note) {
+    if (State.mode === 'gate' || !u) return;
+    if (!canEditTrust()) { toast('최고관리자(admin)만 신뢰 등급을 변경할 수 있어요.', 'warn'); return; }
+    var lv = normalizeTrustLevel(level);
+    var prev = normalizeTrustLevel(u.trust_level);
+    var nt = String(note == null ? '' : note).trim();
+    var te = State.trustEdit;
+    if (nt.length > TRUST_NOTE_MAX) {
+      if (te) { te.error = '메모는 ' + TRUST_NOTE_MAX + '자 이하로 적어 주세요.'; te.msg = ''; }
+      renderTrustDependent();
+      return;
+    }
+    if (lv === prev && nt === String(u.trust_note || '')) {
+      if (te) { te.error = ''; te.msg = '이미 같은 등급이에요 · ' + trustLabel(lv); }
+      renderTrustDependent();
+      return;
+    }
+    openConfirmModal({
+      kind: 'trust-level',
+      badge: '관리자 확인 필요 · 신뢰 등급',
+      title: '신뢰 등급 변경 확인',
+      desc: '「' + (u.nickname || '회원') + '」 회원의 신뢰 등급을 [' + trustLabel(prev) + '] → [' + trustLabel(lv) + '](으)로 바꿉니다. 아직 바뀌지 않았어요. [등급 저장]을 누르면 적용되고 회원 탭과 최근 보정 배지에 바로 반영됩니다.',
+      lines: [
+        { dot: 'amber', text: '대상 · ' + (u.nickname || '회원') + ' · ' + (u.email || '이메일 정보 없음') },
+        { dot: 'blue', text: '변경 · [' + trustLabel(prev) + '] → [' + trustLabel(lv) + ']' },
+        { dot: 'green', text: '메모 · ' + (nt || '없음') }
+      ],
+      confirmLabel: '등급 저장',
+      run: function () { saveTrustLevel(u.user_id, lv, nt); }
+    });
+  }
+  function onTrustSaveClick() {
+    var U = State.users;
+    var u = findUser(U.selectedId);
+    if (!u) return;
+    var te = State.trustEdit;
+    if (te && te.busy) return;
+    proposeTrustLevelSave(u, te ? te.level : u.trust_level, te ? te.note : u.trust_note);
+  }
+
   async function loadUsersData(silent) {
     var U = State.users;
     if (State.mode === 'demo') { renderUsers(); return; }
@@ -4420,9 +4778,11 @@
     }
     U.pending = false; U.error = '';
     U.list = (Array.isArray(res && res.data) ? res.data : []).map(normalizeUser).filter(function (u) { return !!u.user_id; });
+    applyTrustMetaToUsers();
     U.loaded = true; U.lastAt = Date.now();
     if (State.tab === 'users') renderUsers();
     renderNav();
+    if (State.role === 'admin') loadTrustMeta(true);
   }
 
   async function loadUserActivity(uid, silent) {
@@ -4456,6 +4816,8 @@
     U.detailOpen = true;
     U.detailTab = 'all';
     U.detail = null; U.detailError = ''; U.detailPending = false; U.detailLoading = true;
+    var pu0 = findUser(uid);
+    State.trustEdit = { uid: String(uid), level: normalizeTrustLevel(pu0 ? pu0.trust_level : 'normal'), note: pu0 ? (pu0.trust_note || '') : '', busy: false, dirty: false, error: '', msg: '' };
     renderUsers();
     renderUserDrawer();
     if (State.mode === 'demo') {
@@ -4637,11 +4999,14 @@
         el('div', { class: 'uc-top' }, [
           el('b', { class: 'uc-nick', text: u.nickname || '이웃' }),
           rolePill(u.role),
+          trustBadgeEl(u.trust_level, { cls: 'uc-trust' }),
+          isPromotionCandidate(u) ? trustPromoteBadgeEl('uc-promote') : null,
           el('span', { class: 'uc-email mono', text: u.email || '이메일 정보 없음' })
         ]),
         el('div', { class: 'uc-meta' }, [
           el('span', { text: '가입 ' + fmtDay(u.created_at) }),
           el('span', { text: '최근 접속 ' + (u.last_sign_in_at ? fmtRel(u.last_sign_in_at) : '기록 없음') }),
+          el('span', { class: 'mono uc-trustcounts', text: '추천 ' + fmtNum(u.endorsement_count) + ' · 초대 ' + fmtNum(u.invite_count) }),
           el('span', { class: 'mono uc-uid', text: 'UID ' + shortUid(uid) })
         ])
       ]),
@@ -4661,6 +5026,7 @@
     if (statusEl) statusEl.textContent = '';
     if (!can) {
       if (pend) pend.hidden = true;
+      var tp0 = $('usersTrustPending'); if (tp0) tp0.hidden = true;
       listEl.appendChild(el('div', { class: 'empty', text: '최고관리자만 열람할 수 있습니다.' }));
       return;
     }
@@ -4669,16 +5035,24 @@
       pend.hidden = !U.pending;
       if (U.pending) pend.textContent = USERS_PENDING_MSG;
     }
+    var tp = $('usersTrustPending');
+    if (tp) {
+      tp.hidden = !U.trustPending;
+      if (U.trustPending) tp.textContent = TRUST_SQL_MSG;
+    }
     var all = U.list || [];
-    var nAdmin = 0, nMod = 0, nUser = 0, nNew = 0;
+    var nAdmin = 0, nMod = 0, nUser = 0, nNew = 0, nTrusted = 0, nCaution = 0, nPromo = 0;
     var now = Date.now();
     all.forEach(function (u) {
       if (u.role === 'admin') nAdmin++; else if (u.role === 'moderator') nMod++; else nUser++;
       var t = tsOf(u.created_at);
       if (t && now - t >= 0 && now - t < 86400000) nNew++;
+      if (normalizeTrustLevel(u.trust_level) === 'trusted') nTrusted++;
+      else if (normalizeTrustLevel(u.trust_level) === 'caution') nCaution++;
+      if (isPromotionCandidate(u)) nPromo++;
     });
     if (statsEl) {
-      [['전체', all.length], ['최고관리자', nAdmin], ['부관리자', nMod], ['일반', nUser], ['24시간 내 가입', nNew]].forEach(function (it) {
+      [['전체', all.length], ['최고관리자', nAdmin], ['부관리자', nMod], ['일반', nUser], ['24시간 내 가입', nNew], ['✓ 신뢰 회원', nTrusted], ['주의', nCaution], ['승급 후보', nPromo]].forEach(function (it) {
         statsEl.appendChild(el('span', { class: 'us-chip' }, [el('span', { class: 'us-chip-l', text: it[0] }), el('b', { class: 'mono', text: fmtNum(it[1]) })]));
       });
     }
@@ -4754,6 +5128,80 @@
     ]);
   }
 
+  function renderUserTrust(u) {
+    var box = $('udTrust'); if (!box) return;
+    box.textContent = '';
+    if (!u) return;
+    var uid = String(u.user_id || '');
+    var lv = normalizeTrustLevel(u.trust_level);
+    var te = State.trustEdit;
+    if (!te || te.uid !== uid) {
+      te = State.trustEdit = { uid: uid, level: lv, note: u.trust_note || '', busy: false, dirty: false, error: '', msg: '' };
+    } else if (!te.dirty) {
+      te.level = lv;
+      te.note = u.trust_note || '';
+    }
+    box.appendChild(el('div', { class: 'ud-trust-top' }, [
+      el('span', { class: 'ud-trust-k', text: '신뢰 등급' }),
+      trustBadgeEl(lv, { cls: 'ud-trust-badge' }),
+      isPromotionCandidate(u) ? trustPromoteBadgeEl('ud-trust-promote') : null,
+      el('span', { class: 'ud-trust-counts mono', text: '추천 ' + fmtNum(u.endorsement_count) + ' · 초대 ' + fmtNum(u.invite_count) })
+    ]));
+    if (!canEditTrust()) {
+      if (u.trust_note) box.appendChild(el('p', { class: 'ud-trust-note', text: '메모 · ' + u.trust_note }));
+      box.appendChild(el('p', { class: 'ud-trust-ro', text: '읽기 전용 · 최고관리자(admin)만 신뢰 등급을 변경할 수 있어요.' }));
+      return;
+    }
+    if (State.users.trustPending && te.error !== TRUST_SQL_MSG) {
+      box.appendChild(el('p', { class: 'trust-msg err ud-trust-pending', id: 'udTrustPending', attrs: { role: 'note' }, text: TRUST_SQL_MSG }));
+    }
+    var seg = el('div', { class: 'trust-seg', attrs: { role: 'group', 'aria-label': '신뢰 등급 선택' } });
+    [['normal', TRUST_LEVEL_LABEL.normal], ['trusted', TRUST_LEVEL_LABEL.trusted], ['caution', TRUST_LEVEL_LABEL.caution]].forEach(function (it) {
+      var segBtn = el('button', {
+        class: 'trust-seg-btn trust-' + it[0] + (te.level === it[0] ? ' on' : ''), type: 'button',
+        dataset: { trustLevel: it[0] }, attrs: { 'aria-pressed': te.level === it[0] ? 'true' : 'false' },
+        text: it[1],
+        on: { click: function () { te.level = it[0]; te.dirty = true; te.error = ''; te.msg = ''; renderUserTrust(u); } }
+      });
+      segBtn.disabled = !!te.busy;
+      seg.appendChild(segBtn);
+    });
+    box.appendChild(seg);
+    var noteInput = el('input', {
+      class: 'trust-note-input', type: 'text', id: 'udTrustNote', maxlength: TRUST_NOTE_MAX,
+      placeholder: '선택 메모 (최대 ' + TRUST_NOTE_MAX + '자)',
+      attrs: { autocomplete: 'off', 'aria-label': '신뢰 등급 메모 (최대 ' + TRUST_NOTE_MAX + '자)' }
+    });
+    noteInput.value = te.note || '';
+    noteInput.addEventListener('input', function () {
+      te.note = String(noteInput.value || '').slice(0, TRUST_NOTE_MAX);
+      te.dirty = true; te.error = ''; te.msg = '';
+      var c = $('udTrustNoteCount'); if (c) c.textContent = te.note.length + ' / ' + TRUST_NOTE_MAX;
+    });
+    box.appendChild(el('div', { class: 'trust-note-row' }, [
+      noteInput,
+      el('span', { class: 'trust-note-count mono', id: 'udTrustNoteCount', text: String((te.note || '').length) + ' / ' + TRUST_NOTE_MAX })
+    ]));
+    if (te.error || te.msg) {
+      box.appendChild(el('p', {
+        class: 'trust-msg' + (te.error ? ' err' : ' ok'), id: 'udTrustMsg',
+        attrs: { role: te.error ? 'alert' : 'status' }, text: te.error || te.msg
+      }));
+    }
+    box.appendChild(el('div', { class: 'trust-actions' }, [
+      (function () {
+        var saveBtn = el('button', {
+          class: 'btn primary sm trust-save', id: 'udTrustSave', type: 'button',
+          text: te.busy ? '저장 중…' : '등급 저장',
+          on: { click: onTrustSaveClick }
+        });
+        saveBtn.disabled = !!te.busy;
+        return saveBtn;
+      })(),
+      el('span', { class: 'trust-hint', text: '저장 전 확인 모달 · 최고관리자 전용' })
+    ]));
+  }
+
   function renderUserDrawer() {
     var d = $('userDrawer'), bd = $('userDrawerBackdrop');
     if (!d) return;
@@ -4778,6 +5226,7 @@
     meta.appendChild(el('span', { class: 'ud-metaitem', text: '가입 ' + fmtDay(u.created_at) }));
     meta.appendChild(el('span', { class: 'ud-metaitem', text: '최근 접속 ' + (u.last_sign_in_at ? fmtRel(u.last_sign_in_at) : '기록 없음') }));
     meta.appendChild(el('span', { class: 'ud-metaitem', text: '수정 ' + fmtNum(u.edit_count) + ' · 댓글 ' + fmtNum(u.comment_count) + ' · 문의 ' + fmtNum(u.ticket_count) }));
+    renderUserTrust(u);
     Array.prototype.forEach.call(document.querySelectorAll('#udTabs .ud-tab'), function (b) {
       var on = b.getAttribute('data-ud') === U.detailTab;
       b.classList.toggle('on', on);
@@ -4862,28 +5311,39 @@
     var tnoToUid = { A7K2: 'demo-u-106', B3QX: 'demo-u-104', C9MD: 'demo-u-105', D2RF: 'demo-u-101', E8TN: 'demo-u-102', F4WP: 'demo-u-106', G6HC: 'demo-u-105', H5ZJ: 'demo-u-110', J7VB: 'demo-u-103' };
     State.tickets.forEach(function (t) { if (!t.user_id) t.user_id = tnoToUid[String(t.ticket_no || '').split('-').pop()] || ''; });
     var raw = [
-      { user_id: 'demo-u-admin', email: 'admin@example.com', nickname: '운영자', created_at: day(21), last_sign_in_at: ago(3), role: 'admin' },
-      { user_id: 'demo-u-mod', email: 'helper@example.com', nickname: '주말도우미', created_at: day(12), last_sign_in_at: ago(140), role: 'moderator' },
-      { user_id: 'demo-u-106', email: 'songcheon@example.com', nickname: '송천동주민', created_at: day(9), last_sign_in_at: ago(22), role: 'user' },
-      { user_id: 'demo-u-104', email: 'yuseong@example.com', nickname: '유성구러버', created_at: day(6), last_sign_in_at: ago(65), role: 'user' },
-      { user_id: 'demo-u-105', email: 'dongjak@example.com', nickname: '동작구산책', created_at: day(4), last_sign_in_at: ago(260), role: 'user' },
-      { user_id: 'demo-u-108', email: 'jeonju.pen@example.com', nickname: '전주신호러버', created_at: day(3), last_sign_in_at: ago(520), role: 'user' },
-      { user_id: 'demo-u-102', email: 'test@example.com', nickname: '테스트계정', created_at: day(2), last_sign_in_at: ago(900), role: 'user' },
-      { user_id: 'demo-u-103', email: 'xss+user@example.com', nickname: '<img src=x onerror="window.__xssUser=1">', created_at: ago(180), last_sign_in_at: ago(95), role: 'user' },
-      { user_id: 'demo-u-109', email: 'nightwalk@example.com', nickname: '밤산책', created_at: ago(40), last_sign_in_at: '', role: 'user' },
-      { user_id: 'demo-u-110', email: 'seoul.worker@example.com', nickname: '서울워커', created_at: ago(18), last_sign_in_at: ago(12), role: 'user' },
-      { user_id: 'demo-u-101', email: 'jeonjudukjin@example.com', nickname: '전주덕진주민', created_at: ago(9), last_sign_in_at: ago(7), role: 'user' }
+      { user_id: 'demo-u-admin', email: 'admin@example.com', nickname: '운영자', created_at: day(21), last_sign_in_at: ago(3), role: 'admin', trust_level: 'normal', endorsement_count: 0, invite_count: 0 },
+      { user_id: 'demo-u-mod', email: 'helper@example.com', nickname: '주말도우미', created_at: day(12), last_sign_in_at: ago(140), role: 'moderator', trust_level: 'normal', endorsement_count: 0, invite_count: 0 },
+      { user_id: 'demo-u-106', email: 'songcheon@example.com', nickname: '송천동주민', created_at: day(9), last_sign_in_at: ago(22), role: 'user', trust_level: 'trusted', trust_note: '교차 측정 5회 일치 · 추천 5명', endorsement_count: 5, invite_count: 2 },
+      { user_id: 'demo-u-104', email: 'yuseong@example.com', nickname: '유성구러버', created_at: day(6), last_sign_in_at: ago(65), role: 'user', trust_level: 'normal', endorsement_count: 4, invite_count: 0 },
+      { user_id: 'demo-u-105', email: 'dongjak@example.com', nickname: '동작구산책', created_at: day(4), last_sign_in_at: ago(260), role: 'user', trust_level: 'normal', endorsement_count: 3, invite_count: 1 },
+      { user_id: 'demo-u-108', email: 'jeonju.pen@example.com', nickname: '전주신호러버', created_at: day(3), last_sign_in_at: ago(520), role: 'user', trust_level: 'normal', endorsement_count: 2, invite_count: 0 },
+      { user_id: 'demo-u-102', email: 'test@example.com', nickname: '테스트계정', created_at: day(2), last_sign_in_at: ago(900), role: 'user', trust_level: 'caution', trust_note: '상식 범위 밖 보정 반복', endorsement_count: 0, invite_count: 0 },
+      { user_id: 'demo-u-103', email: 'xss+user@example.com', nickname: '<img src=x onerror="window.__xssUser=1">', created_at: ago(180), last_sign_in_at: ago(95), role: 'user', trust_level: 'normal', endorsement_count: 0, invite_count: 0 },
+      { user_id: 'demo-u-109', email: 'nightwalk@example.com', nickname: '밤산책', created_at: ago(40), last_sign_in_at: '', role: 'user', trust_level: 'normal', endorsement_count: 0, invite_count: 0 },
+      { user_id: 'demo-u-110', email: 'seoul.worker@example.com', nickname: '서울워커', created_at: ago(18), last_sign_in_at: ago(12), role: 'user', trust_level: 'normal', endorsement_count: 0, invite_count: 0 },
+      { user_id: 'demo-u-101', email: 'jeonjudukjin@example.com', nickname: '전주덕진주민', created_at: ago(9), last_sign_in_at: ago(7), role: 'user', trust_level: 'normal', endorsement_count: 0, invite_count: 0 }
     ];
     State.users.list = raw.map(function (u) {
       var uid = u.user_id;
       return normalizeUser({
         user_id: uid, email: u.email, nickname: u.nickname, created_at: u.created_at, last_sign_in_at: u.last_sign_in_at, role: u.role,
+        trust_level: u.trust_level, trust_note: u.trust_note || '', endorsement_count: u.endorsement_count || 0, invite_count: u.invite_count || 0,
         edit_count: State.edits.filter(function (e) { return e.editor_id === uid; }).length,
         comment_count: State.comments.filter(function (c) { return c.author_id === uid; }).length,
         ticket_count: State.tickets.filter(function (t) { return t.user_id === uid; }).length
       });
     });
+    /* 데모 신뢰 지도 — 최근 보정 카드의 작성자 배지가 같은 trustMap 을 봅니다. */
+    State.trustMap = {};
+    State.users.list.forEach(function (u) {
+      State.trustMap[u.user_id] = {
+        trust_level: u.trust_level, trust_note: u.trust_note || '', trust_updated_at: '',
+        endorsement_count: u.endorsement_count || 0, invite_count: u.invite_count || 0
+      };
+    });
     State.users.loaded = true; State.users.loading = false; State.users.error = ''; State.users.pending = false;
+    State.users.trustPending = false; State.users.trustLoaded = true; State.users.trustLoading = false;
+    State.trustEdit = { uid: '', level: 'normal', note: '', busy: false, dirty: false, error: '', msg: '' };
     State.users.lastAt = Date.now(); State.users.query = ''; State.users.sort = 'recent_join';
     State.users.selectedId = null; State.users.detail = null; State.users.detailOpen = false;
     State.users.detailLoading = false; State.users.detailError = ''; State.users.detailPending = false; State.users.detailTab = 'all';
