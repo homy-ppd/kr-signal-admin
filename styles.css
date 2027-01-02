@@ -355,6 +355,26 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-3)
 .tstat-chip { gap: 5px; }
 .tstat-chip .cnum.unread-num { font-size: 10.5px; font-weight: 750; color: #FFB07A; background: rgba(240, 136, 62, .20); border-radius: 99px; padding: 1px 6px; }
 .tstat-unanswered:not(.on) { border-color: rgba(240, 136, 62, .42); color: #F0883E; background: rgba(240, 136, 62, .08); }
+/* ── 돌발 제보([돌발: ...]) 원탭 필터 칩 · 카드 배지 ── */
+.burst-chip { gap: 5px; border-color: rgba(240, 136, 62, .46); color: #FFB07A; background: rgba(240, 136, 62, .10); }
+.burst-chip:hover { border-color: rgba(240, 136, 62, .72); color: #FFD0A6; background: rgba(240, 136, 62, .18); }
+.burst-chip.on { background: #F0883E; color: #1B1206; border-color: #F0883E; }
+.burst-chip .burst-chip-ico { font-size: 12px; line-height: 1; }
+.burst-chip .cnum.burst-num { font-size: 10.5px; font-weight: 800; color: #FFD0A6; background: rgba(240, 136, 62, .24); border-radius: 99px; padding: 1px 6px; }
+.burst-chip.on .cnum.burst-num { color: #1B1206; background: rgba(255, 255, 255, .42); }
+.burst-chip.on .cnum { color: #1B1206; }
+.burst-badge {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px; border-radius: 99px;
+  font-size: 12px; font-weight: 800; letter-spacing: -.01em; white-space: nowrap; border: 1px solid transparent;
+}
+.burst-badge .bb-ico { font-size: 13px; line-height: 1; }
+.burst-badge .bb-tag { font-size: 9.5px; font-weight: 800; letter-spacing: .02em; padding: 1px 5px; border-radius: 99px; background: rgba(0, 0, 0, .22); }
+.burst-badge.burst-fail { color: #FF9A93; background: rgba(248, 81, 73, .16); border-color: rgba(248, 81, 73, .55); box-shadow: 0 0 0 3px rgba(248, 81, 73, .07); }
+.burst-badge.burst-work { color: #FFC078; background: rgba(240, 136, 62, .16); border-color: rgba(240, 136, 62, .55); box-shadow: 0 0 0 3px rgba(240, 136, 62, .07); }
+.burst-badge.burst-ice { color: #9AD8FF; background: rgba(56, 160, 253, .16); border-color: rgba(56, 160, 253, .55); box-shadow: 0 0 0 3px rgba(56, 160, 253, .07); }
+.burst-badge.burst-etc { color: var(--ink-2); background: var(--surface-2); border-color: var(--line); }
+.ticket-card.is-burst { background: linear-gradient(180deg, rgba(240, 136, 62, .055), var(--surface) 42%); }
+.ticket-card.is-burst.is-unanswered { border-left-color: rgba(240, 136, 62, .78); }
 .unanswered-badge {
   flex: 0 0 auto; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border-radius: 99px;
   font-size: 11.5px; font-weight: 750; color: #FFB07A; background: rgba(240, 136, 62, .13);
@@ -620,6 +640,29 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-3)
 .map-hint { margin-top: 12px; }
 
 /* ─────────── ⑤ 통계·잠금 ─────────── */
+/* 서비스 현황 · 최근 업데이트 카드 */
+.update-card { margin-bottom: 12px; padding: 15px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
+.up-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 11px; }
+.up-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.up-ava-wrap { width: 38px; height: 38px; border-radius: 50%; overflow: hidden; background: #EAF7F0; flex: 0 0 auto; box-shadow: 0 0 0 2px rgba(63, 185, 80, .28); }
+.up-ava { width: 100%; height: 100%; }
+.up-title-t { min-width: 0; }
+.up-title h3 { margin: 0; font-size: 14px; font-weight: 750; }
+.up-sub { margin: 3px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.up-sub b { color: var(--ink-2); font-weight: 700; }
+.up-links { display: flex; gap: 6px; flex-wrap: wrap; }
+.up-link { display: inline-flex; align-items: center; height: 32px; padding: 0 11px; border-radius: 9px; border: 1px solid rgba(56, 139, 253, .45); background: rgba(56, 139, 253, .13); color: #79C0FF; font-size: 12px; font-weight: 700; text-decoration: none; white-space: nowrap; }
+.up-link:hover { background: rgba(56, 139, 253, .22); }
+.up-link.alt { border-color: rgba(34, 197, 94, .45); background: rgba(34, 197, 94, .12); color: #3FB950; }
+.up-link.alt:hover { background: rgba(34, 197, 94, .22); }
+.up-list { display: flex; flex-direction: column; gap: 7px; }
+.up-item { display: flex; gap: 9px; align-items: flex-start; padding: 9px 10px; border: 1px solid var(--line-soft); background: var(--surface-2); border-radius: 10px; min-width: 0; }
+.up-ver { flex: 0 0 auto; font-size: 10.5px; font-weight: 700; color: #3FB950; background: rgba(34, 197, 94, .12); border-radius: 6px; padding: 2px 6px; margin-top: 1px; white-space: nowrap; }
+.up-item-admin .up-ver { color: #FFC078; background: rgba(240, 136, 62, .14); }
+.up-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.up-body b { font-size: 12.5px; font-weight: 750; color: var(--ink); line-height: 1.45; }
+.up-body span { font-size: 11.8px; color: var(--ink-3); line-height: 1.55; overflow-wrap: anywhere; }
+.up-body code { font-family: var(--mono); font-size: 11px; background: rgba(110, 118, 129, .22); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; color: #79C0FF; }
 .stats-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: 12px; align-items: start; }
 .stat-box { min-width: 0; padding: 15px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
 .box-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
@@ -655,7 +698,23 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-3)
 body.ai-open .ai-fab { opacity: 0; pointer-events: none; transform: translateY(8px); }
 /* 보안 게이트(비로그인)에서는 작업 도우미 버튼도 숨김 — 로그인 화면만 보이게 */
 body[data-mode="gate"] .ai-fab { display: none; }
-.ai-fab-ico { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, #6CB6FF, #BC8CFF); color: #fff; }
+.ai-fab-ico { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: #E7F8EF; color: #fff; overflow: hidden; }
+/* 초록이 마스코트 (128px WebP data URI 인라인) — FAB · 사이드바 · AI 헤더 · 로딩 상태 */
+img.choroki { display: block; object-fit: cover; background: #EAF7F0; }
+.ai-fab-ava { width: 100%; height: 100%; border-radius: 50%; }
+.nb-ico-ava { width: 18px; height: 18px; border-radius: 50%; overflow: hidden; }
+.nb-ava { width: 100%; height: 100%; border-radius: 50%; }
+.ai-head-ava { width: 100%; height: 100%; border-radius: 50%; }
+.ai-pend { padding: 10px 12px; }
+.ai-pend-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.ai-pend-ava { width: 30px; height: 30px; border-radius: 50%; flex: 0 0 auto; box-shadow: 0 0 0 2px rgba(63, 185, 80, .26); animation: choroki-bob 1.1s ease-in-out infinite; }
+.ai-pend-t { min-width: 0; flex: 1 1 auto; }
+.ai-pend-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ai-pend-name { font-size: 12.5px; font-weight: 800; color: #3FB950; }
+.ai-pend-top .ai-badge { margin-bottom: 0; }
+.ai-pend .ai-lead { margin-top: 4px; }
+@keyframes choroki-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.5px); } }
+@media (prefers-reduced-motion: reduce) { .ai-pend-ava { animation: none; } }
 .ai-backdrop { position: fixed; inset: 0; z-index: 55; background: rgba(0, 0, 0, .32); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
 .ai-drawer {
   position: fixed; top: 0; right: 0; bottom: 0; z-index: 60; width: min(360px, 100vw);
@@ -666,7 +725,7 @@ body[data-mode="gate"] .ai-fab { display: none; }
 .ai-drawer.open { transform: none; }
 .ai-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px 12px; border-bottom: 1px solid var(--line-soft); flex: 0 0 auto; }
 .ai-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.ai-ico { width: 32px; height: 32px; border-radius: 10px; background: linear-gradient(135deg, #388BFD, #8957E5); color: #fff; display: grid; place-items: center; flex: 0 0 auto; }
+.ai-ico { width: 32px; height: 32px; border-radius: 50%; background: #E7F8EF; color: #fff; display: grid; place-items: center; flex: 0 0 auto; overflow: hidden; }
 .ai-title b { display: block; font-size: 14px; font-weight: 750; letter-spacing: -.02em; }
 .ai-title span { display: block; font-size: 11px; color: #3FB950; font-weight: 650; margin-top: 1px; }
 .ai-ctx { padding: 9px 16px; font-size: 11.5px; color: var(--ink-3); background: var(--surface-2); border-bottom: 1px solid var(--line-soft); line-height: 1.45; flex: 0 0 auto; }

@@ -94,6 +94,13 @@
   7. `주요 지역` — **주요 지역(상단 지역 칩·전국 현황 바로가기) 편집·저장** → 일반 사이트(kr-signal)에 실시간 반영 (아래 3-1).
 - **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 7탭 바(390px에서는 탭 바를 가로로 스크롤), 모바일 390×844에서 가로 오버플로 0.
 
+### 돌발 제보 자동 배지 · 초록이 마스코트 · 서비스 현황 카드 · 로그아웃 완전 초기화 (2027-01-03)
+- **`[돌발: ...]` 자동 파싱(DB 변경 0)**: 일반 사이트 `v2027.01.07` 의 1탭 돌발 제보가 `support_tickets.description` 앞에 붙이는 `[돌발: 신호 고장]` · `[돌발: 공사 중]` · `[돌발: 빙판·미끄럼]` 접두어를 화면에서만 읽습니다(`BURST_PREFIX_RE` · `parseBurst`). 원본 `description` 문자열은 그대로 보존하고, 카드 상단에 **🚨 신호 고장 / 🚧 공사 중 / ❄️ 빙판·미끄럼** 배지(`.burst-badge` + `돌발` 태그)를 띄우며 본문에는 접두어를 뺀 내용을 보여 줍니다.
+- **돌발 제보 원탭 필터 칩**: 문의·제보 탭 상태 필터 줄 끝에 `🚨 돌발 제보` 칩을 추가했습니다. 숫자는 **미처리(접수 + 처리 중) 건수**, 돌발 제보가 없으면 `0`, 한 번 누르면 돌발 제보만 모아 보고 다시 누르면 해제됩니다. 기존 상태 필터 5종(`tstat-chip`) · 유형 필터 · 답장/템플릿/상태 변경/미답변 배지 동작은 그대로입니다.
+- **초록이 마스코트**: `downloads/ai-mascot-choroki.png` 를 128px WebP data URI(약 2.3KB · `CHOROKI_AVA`)로 인라인해 추가 이미지 요청 0회로 **작업 도우미 FAB · 사이드바 · AI 헤더 · 업데이트 카드 아바타**에 적용했습니다. AI 응답 대기 로딩 말풍선은 초록이 아바타 + `Workers AI` 배지 + **`초록이가 확인 중…`** 로 표시합니다(감속 모션 존중). 기존 확인 후 원클릭 실행 버튼 · 신호 위치 미니 지도 카드 · `availableTabs` 환각 방어 · 신호 샤드 디코더는 그대로입니다.
+- **`통계·잠금` 탭 — `서비스 현황 · 최근 업데이트` 카드**: 일반 사이트 `v2027.01.07 ~ v2027.01.08` 핵심 기능(초록이 마스코트 · 1초 출발 비교 · 극악 신호등 성적표 TOP 5 · 1탭 돌발 제보 · 계정별 데이터 분리/로그아웃 격리)을 요약하고 **`초록불 지도 ↗`**(`https://homy-ppd.github.io/kr-signal/`) · **`홍보 랜딩 ↗`**(`https://homy-ppd.github.io/kr-signal-landing/`) 바로 열기 링크를 둡니다(새 탭 · `noopener noreferrer`). 금지 문구 0건.
+- **로그아웃 · 계정 전환 완전 초기화(`clearAdminSession`)**: 게이트로 돌아갈 때(`showGate`) 메모리 상태(티켓·댓글·신고·보정·신호 작업 공간·회원·운영진·지역·API 상태·AI 대화/초안/제안·되돌리기·탭을 `tickets` 로)와 DOM 목록·지도 마커·토스트·비밀번호 칸을 모두 비웁니다. 실서버 작업 공간 키는 계정 UID 별 **`kr_admin_ws_v1_live_<uid>`** 로 분리해 다음 계정에 다른 관리자의 신호·감사 로그가 보이지 않습니다. 로그아웃 뒤 늦게 도착한 데이터 로드·Workers AI 응답도 폐기합니다.
+
 ### 문의 답장 · 문의 탭 UI 개선 (2027-01-02)
 - **운영팀 답장 (`support_tickets.admin_reply`)**: 각 문의 카드 안의 `운영팀 답장` 박스에서 1~500자 답장을 작성해 `답장 보내기`(상태 유지) 또는 `답장 + 완료 처리`(상태 `resolved` 함께)로 저장합니다. 저장 호출은 `update({ admin_reply, admin_replied_at, admin_replied_by, status? }).eq('ticket_no', …).select('*').maybeSingle()` 이며, DB 트리거가 `admin_replied_at/by` 를 서버에서 덮어씁니다. 이미 답장이 있으면 내용·시각·`답장 수정` 버튼을 보여 주고, 수정 모드에는 `취소` 가 있습니다. 빠른 템플릿(`확인했습니다. 반영할게요` · `현장 확인 후 업데이트했습니다` · `추가 정보가 필요해요`)을 누르면 입력칸에 바로 채워집니다. 글자 수(`N / 500`) 실시간 표시·빈 값/500자 초과 차단, 답장 내용은 `textContent` 로만 렌더합니다(XSS 방지).
 - **SQL 미적용 방어**: `admin_reply` 컬럼/권한이 아직 없어 `42703` · `PGRST204` · `42501` 오류가 오면 `support_tickets_self_service_and_replies.sql 적용 후 답장할 수 있어요` 라고 카드와 토스트에 안내하고 입력한 초안은 그대로 둡니다. 이때도 기존 상태 변경(`update({ status })`)은 정상 동작합니다.
@@ -139,7 +146,7 @@
 - **삭제된 신호 · 복구 대기**: 신호 목록 아래에 `deletedAt`(누가·언제)과 **`복구`** 버튼이 있는 목록이 표시됩니다. `복구`를 누르면 즉시 되살아나고 감사 로그에 `복구`로 기록됩니다(이미 복구된 신호의 대기 중 삭제 Undo 항목은 자동 정리).
 - **`↶ 되돌리기(Undo)`**: 추가/수정/삭제를 스택(최대 30)에 쌓아 두고 1탭으로 원상복구. 삭제 Undo는 `deletedAt`을 해제해 복구합니다. 버튼에 남은 단계 수 표시.
 - **`변경 이력 · 감사 로그`**: 추가·수정·삭제·복구·되돌리기 로그(최근 50건)를 **누가 · 언제(절대시각+상대시각) · 이전 값(이름·id·타입·초록/점멸/빨강·좌표·잠금·deletedAt)**과 함께 펼쳐 봅니다. AI가 제안해 관리자 확인을 거친 실행은 `AI 제안 → 관리자 확인 실행`으로 표기됩니다. 모든 변경은 토스트로도 안내합니다.
-- **저장 위치**: 지도 작업 공간(신호 목록 + 변경 이력)은 이 브라우저의 `localStorage`(`kr_admin_ws_v1_demo` / `kr_admin_ws_v1_live`)에 저장됩니다. **DB에는 신호 이름·좌표 테이블이 아직 없어**(schema.sql 참고) 지도 작업은 서버로 전송하지 않는 관리자 초안입니다. 되돌리기 스택은 새로고침 시 초기화됩니다.
+- **저장 위치**: 지도 작업 공간(신호 목록 + 변경 이력)은 이 브라우저의 `localStorage`(`kr_admin_ws_v1_demo` / 실서버 `kr_admin_ws_v1_live_<내 UID>`)에 저장됩니다. **DB에는 신호 이름·좌표 테이블이 아직 없어**(schema.sql 참고) 지도 작업은 서버로 전송하지 않는 관리자 초안입니다. 되돌리기 스택은 새로고침 시 초기화됩니다.
 - 지도 조작: 드래그 이동(오프라인), `＋/－` 확대·축소, 홈 버튼(기본 위치 · 전북 전주시 덕진구).
 
 ### 관리자 작업 도우미 AI (Cloudflare Workers AI 무료 + 로컬 규칙 폴백)
@@ -316,6 +323,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 ## 4. 검증 결과 (Playwright · Chromium headless)
 
 - 스크립트
+  - `kr-signal-admin-verify/verify_admin_update.py` — **돌발 제보 필터·초록이 마스코트·최신 업데이트 카드·로그아웃 완전 초기화 신규 검증**(정적 · 데모 1280/390 · 실서버 fake 돌발 3종 배지/답장/상태 변경 · Workers AI 로딩 상태 `초록이가 확인 중…` · 로그아웃 후 메모리/DOM/AI/신호/회원 0 · admin→mod 계정 전환 잔상 0 · AI 대기 중 로그아웃 늦은 응답 폐기 · 캡처 2장): **71 passed / 0 failed** (`admin_update_report.json`)
   - `kr-signal-admin-verify/verify.py` (+ `fake_supabase.js`) — 전체 회귀(정적·데모·모바일·실서버 fake·운영진/주요 지역·프로덕션 가드 + AI 업그레이드·보정 삭제): **384 passed / 0 failed** (`verify_report.json`)
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
   - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내 · 라이브 배포·게이트 보안): **123 passed / 0 failed** (`users_report.json`)
@@ -325,6 +333,8 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `kr-signal-admin-verify/verify_trust_level.py` — **회원 신뢰 등급 · 승급 후보 · 보정 카드 배지 · AI 연동 신규 검증**(정적 · 데모 1280/390(캡처 2장) · 실서버 fake(보강 조회·AI 버튼/모달/취소/RPC/배지·수동 저장·주의 변경) · SQL 미적용 PGRST202/42703/42501 · 일반 오류 XX000 · 부관리자 차단 · 라이브 배포 반영): **113 passed / 0 failed** (`--live` 포함 121 · `trust_level_report.json`)
   - `kr-signal-admin-verify/verify_superadmin.py` — **최고관리자 격상 · 운영 권한 변경 · 메인 책임자(is_owner) 보호 신규 검증**(정적 SQL pglast + parse_plpgsql · 꺾쇠/백틱 0 · 데모 1280/390(캡처 2장) · 실서버 fake 메인 책임자/격상된 최고관리자 보호 · OWNER_PROTECTED/OWNER_ONLY/CANNOT_DEMOTE_SELF · PGRST202 · 42703 fallback · 부관리자 차단 · 라이브 배포 반영): **106 passed / 0 failed** (`--live` 포함 115 · `superadmin_report.json`)
 - 스크린샷
+  - `/workspace/browser/kr-admin-burst-filter.png` — 1280×1180, 실서버 fake `문의·제보` 탭 — `🚨 돌발 제보 2` 필터 칩 활성 + 돌발 3종 배지(❄️ 빙판·미끄럼 / 🚧 공사 중 / 🚨 신호 고장)
+  - `/workspace/browser/kr-admin-choroki-ai.png` — 1280×900, `통계·잠금` 탭 `서비스 현황 · 최근 업데이트` 카드 + 초록이 작업 도우미 AI 드로어(헤더 초록이 아바타 · Workers AI 답변 · 확인 후 실행 버튼)
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
   - `/workspace/browser/kr-admin-api-status-desktop.png` — 1280×900, 라이브 로그인 게이트(다크 옵스 콘솔)

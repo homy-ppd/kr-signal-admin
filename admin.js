@@ -26,6 +26,34 @@
   var LOGIN_LOCK_MS = 30000;
   var TABLES = ['support_tickets', 'signal_comments', 'signal_reports', 'signal_edits'];
   var TICKET_TYPES = ['신호 위치·누락', '시간 오차', 'API 잠금 신호 오류', '댓글·악용 신고', '기능 건의'];
+  /* ── 돌발 제보([돌발: ...]) 자동 파싱 ────────────────────────────────────────
+     · 일반 사이트 v2027.01.07 의 1탭 돌발 제보가 support_tickets.description 앞에 붙이는
+       접두어([돌발: 신호 고장] · [돌발: 공사 중] · [돌발: 빙판·미끄럼])를 화면에서만 읽어
+       배지·필터로 보여 줍니다. DB 스키마 변경 0 · 원본 description 문자열은 그대로 보존. */
+  var BURST_PREFIX_RE = /^\s*\[돌발\s*:\s*([^\]]+?)\s*\]\s*/;
+  var BURST_KINDS = [
+    { key: 'fail', label: '신호 고장', ico: '🚨', cls: 'burst-fail' },
+    { key: 'work', label: '공사 중', ico: '🚧', cls: 'burst-work' },
+    { key: 'ice', label: '빙판·미끄럼', ico: '❄️', cls: 'burst-ice' }
+  ];
+  function parseBurst(desc) {
+    var m = BURST_PREFIX_RE.exec(String(desc == null ? '' : desc));
+    if (!m) return null;
+    var raw = String(m[1]).trim();
+    var hit = null;
+    for (var i = 0; i < BURST_KINDS.length; i++) {
+      if (raw === BURST_KINDS[i].label || raw.indexOf(BURST_KINDS[i].label) >= 0) { hit = BURST_KINDS[i]; break; }
+    }
+    return {
+      key: hit ? hit.key : 'etc',
+      label: hit ? hit.label : raw,
+      ico: hit ? hit.ico : '🚨',
+      cls: hit ? hit.cls : 'burst-etc',
+      body: String(desc == null ? '' : desc).replace(BURST_PREFIX_RE, '').replace(/^\s+/, '')
+    };
+  }
+  function isBurstTicket(t) { return !!(t && parseBurst(t.description)); }
+  function ticketIsPending(t) { return !!(t && (t.status === 'open' || t.status === 'in_review')); }
   var STATUS_LABEL = { open: '접수', in_review: '처리 중', resolved: '완료', closed: '종료' };
   var STATUS_ORDER = ['open', 'in_review', 'resolved', 'closed'];
   /* 문의 탭 상태 필터 — 미답변(운영팀 답장 없음)을 맨 앞에 두어 바로 처리할 문의를 찾기 쉽게 합니다. */
@@ -154,6 +182,8 @@
   var AI_BADGE_LOCAL = '오프라인 규칙 폴백';
   var AI_BADGE_FALLBACK = 'Workers AI 연결 대기 중 · 임시 규칙 응답';
   var AI_TIMEOUT_MS = 20000;
+  /* 초록이 마스코트(128px WebP data URI) — 버튼·헤더·로딩 상태에 인라인으로 씁니다(추가 요청 0회). */
+  var CHOROKI_AVA = 'data:image/webp;base64,UklGRr4GAABXRUJQVlA4ILIGAAAQIwCdASqAAIAAPlUkjkSjoiEXSsV8OAVEsQBnkwm/quzS5v6f8nObK6C8Jc32gHrg/Y/cV8I/WN4qPTS8w/7Q/pz7wfos/Jn3AP2m6zv0AP2A9Mr9zvhQ/uH+19J/VLWfci1ubl1cMdK/M08iX1fwKkWJLC+2CaHEcm/b3Jc1y0xCLbgZZFcZB/YOnH2vretGqQB1sEMN9i/LahVvMJRjYXuHiS6tvEQ38o79PC6jkPnP0V9JvCA7VW6raSwqpDNcestLfEGAQ8Vek4ZGTI4LJxQ77qXrRi1SCTH0Xf/kCVceb2IkJXT4Lg9mP7lVJjDtbZo9mvcxv+yMosT2/g3r9FLedpsMsSBi5l3zhTXwwmPWbo/S9PKvOcCbLWACAWcAAP79VCurbjE8ZbSE1uojQoQCickxhvnxt9lHTv4M6LJNO0qh7+weQfbjDu27bQLo+O4UGZEe4cOZUUNLJinIh8wukid7zciVewRLI1yFrgvLYv/P51zokl3s4GmoYU9wubWB43r6B7twvNCYZ9eWi3VoTFXNi7cf/iCiaAv4CAgEmUz1avTs0xG5vt7NZ/1DxDy112VDE6nmGDoDx9F8eBe+HuqJmuxwrdhmWUg0t5DmVuOgR7gMeusCYwDThmqPl2L5R3obxtCy4a/vF6j8e49iRTqzh732W92f/RBNi8v8m5WEzzKp1N89od7a8Az6LznMBD6xXEWJ5k3UzCY6fW1dW64cA86NJW86JT/5q1lbrkAewHd/am+IN1c1lYXvz/ioM52/Li3K29lPoF+EV7W7jFAnNCbbb2JH2kCwVZ171yrlr0TeaNi6Ht0NldonyOrZVwigl9iwMZkA+EtK6oQAZD6tPUwq8Zb8iyxqQxW45ogmvZpASs047d3zSUotW8SB3ovysJ89SBdo5F8Wi7L+YnIlN9B+uCwGtUFAN38CBEu5GGLs4q+L53VnrU92MZ2ScwyYlYfSPvpsTQkQ0LwdHsIuxvfeIeaPci94RqJqzb6OYh3NO1uAwvrhYfb/YDd1JlxarlKV1NXEHQjS+KaYVmMmwM7NiilVg88edyMrm+4b4I5161JPEUqWI8xmv5c0ffbjO/O3PTKVqsogILA72P5SO07yjBxYgMD2UeNV2oxg1itCT+gdDmtqJ4TgXYX5OyhKBrj+mNUKmKYmHQML9HroannID7PECu3SYwc7YpySMfmdZzYkGwtfZOcxmMBq6uNw+0DAn/Od/uyPsr///LKT+/PCbeMXTTPI2grBLpKrGGd/TKQ9/+JKsrjlB6o962cLZnGhS5SieOT/DXbz4aOCQekdt8sJUPFSlC5+gVZ3ZA6/DWebJQ7sa5o+amWFDkHxYZKew2861j4JPo7bG5Q+LEGOoYlQQFACRAYLfzMGfY+utWVLGVxEFRVygTh2sTcx5bWQFk++YGff5QSjIqJiKnUBZU8nv0LH3IuBnUOyt9v2v6MfAP//l/p/fTxxD4KBl+xBO//Od/uQuvNj8gawt3YC8JWve2rJf3Y6TRUPoSDYMYAjcnPug5TJjHz/Y1rk3YUB5+x9zFtxoWrwDtut6Cbc8n/9JkyIDHIj+nGQvbCw/jkTagUyxjBw1xKWVTZBXyAAy+4vDd382cfzdDdjwVogqxbw7FZGHLD4mX/OHEyEoDDzWVGfhHspmLvJsWhpV6z54nEC+JEOun2a6BkXVVP950lS0grd7uziB+f323qa6/2koEWof1hxX+egsiiNBCXXiPd4ZQ5B/wc0SzxHwaw4wYNHkY13cLzz8F27fAw3sax22Rqq2t01QHIEksGIzouJCNYDhNZNpyc7YYIwVfcUHa60nByEWUxXpMhTD2IYucCbsawVvEQ2+Iso/CFZVFufQ9bAs/O5PLw7uKLDv1SrnwcfnK7WiaMiDkKEmXYNrdA9WDaEer4hzIAR9Evk3Z5/NYf7tiSUfNlV0iN6vMhaaxyKUQKJhzqDXiT44JvmEPJXVJe2EdLss45gI+dOvnLpPe017YIc/nl6/F6CxpZO+bVrpnBPV/8IorlPr+1p+SNWbj66pKH8Loj64Wg/m1kHY+gKJ7eSDiSHTJgoGdDs6JZmmG6Re0YtUhMtSYzqkmcP75EkBRpyip73wToDTmilTa6UcW3fL15B6cdx6wquA+6APErsoRbjbY8Oh9ROFxZVNGOpQT9OgYN36P7CxX9jCklrfj6PbFvlm9Nnbj3hfGrGZBT6s9Fr9I4kvP7tvKLSPWwirKoVSPaxQjI3tlko8NEWGpVN4yTdWyoRVHW76RjJCmIDqwAA';
   var AI_HISTORY_MAX_MESSAGES = 12;
   var AI_CONTEXT_MAX_CHARS = 6000;
   /* 작업 도우미 AI — "확인 후 원클릭 실행" 액션 버튼
@@ -371,19 +401,63 @@
     b.disabled = !!busy;
     b.textContent = busy ? '확인 중…' : '로그인';
   }
-  function showGate(opts) {
-    opts = opts || {};
+  /* ── 로그아웃 · 세션 만료 · 계정 전환 시 완전 초기화 ────────────────────────
+     이전 계정의 문의·신고·보정·회원·신호·AI 대화가 메모리나 DOM에 남아
+     다음 계정 화면에 잠깐이라도 비치지 않도록 전부 비웁니다. */
+  function clearAdminSession() {
     stopRealtime();
     stopApiMonitor();
     stopUsersWatch();
-    closeUserDrawer(true);
     clearSessionTimer();
-    State.mode = 'gate';
-    State.loading = false;
-    document.body.dataset.mode = 'gate';
-    AI.history = []; AI.pending = false; AI.lastMode = '';
+    closeUserDrawer(true);
     closeAI(true);
     closeConfirmModal();
+    State.user = null; State.role = ''; State.isOwner = false; State.promoted = false;
+    State.tab = 'tickets';
+    State.tickets = []; State.comments = []; State.reports = []; State.edits = [];
+    State.statesById = {}; State.prefixes = []; State.lockedIds = [];
+    State.index = null; State.indexError = ''; State.loadError = ''; State.loading = false;
+    State.unseen = { tickets: 0, comments: 0, edits: 0 };
+    State.newTickets = {}; State.newComments = {}; State.newEdits = {};
+    State.selectedTicketNo = null; State.ticketReply = {}; State.replyFocusNo = null;
+    State.filterType = 'all'; State.filterComment = 'all'; State.filterStatus = 'all';
+    State._prevSummary = null;
+    State.signals = []; State.selectedSignalId = null; State.formMode = 'edit';
+    State.undoStack = []; State.history = []; State.historyOpen = false;
+    State.proposal = null; State.pickPreview = null; State.mapFocus = null;
+    State.aiMessages = [];
+    State.team = { invites: [], moderators: [], loaded: false, loading: false, error: '', inviteError: '', busy: false, ownerPending: false, roleBusy: false, roleMsg: '' };
+    State.users = {
+      list: [], loaded: false, loading: false, error: '', pending: false,
+      query: '', sort: 'recent_join', lastAt: 0, pollTimer: null, reloadTimer: null,
+      selectedId: null, detail: null, detailOpen: false, detailLoading: false, detailError: '', detailPending: false, detailTab: 'all', demoDetail: null,
+      trustPending: false, trustLoaded: false, trustLoading: false
+    };
+    State.trustMap = {};
+    State.trustEdit = { uid: '', level: 'normal', note: '', busy: false, dirty: false, error: '', msg: '' };
+    State.regions = { codes: FEATURED_DEFAULT.slice(), saved: FEATURED_DEFAULT.slice(), loaded: false, loading: false, error: '', msg: '', busy: false, query: '', updatedAt: '', updatedBy: '', dirty: false };
+    var api = State.api;
+    api.running = false; api.busy = false; api.pending = false; api.lastAt = 0; api.nextAt = 0;
+    api.data = { health: null, ulsan: null, seoul: null }; api.log = []; api.skip = { ulsan: false, seoul: false };
+    AI.open = false; AI.greeted = false; AI.lastDraft = ''; AI.lastDraftTicket = ''; AI.pending = false;
+    AI.history = []; AI.lastMode = ''; AI.lastQuestion = '';
+    ['summaryCards', 'ticketList', 'ticketChips', 'ticketStatusChips', 'commentList', 'commentChips', 'editList', 'sigList', 'deletedSigList', 'historyList', 'mapTicketList', 'userList', 'userStats', 'usersStatus', 'inviteList', 'staffList', 'regList', 'regSearchList', 'regSearchSub', 'apiRows', 'apiLog', 'covList', 'lockList', 'lockIdsWrap', 'demoLockList', 'aiMsgs', 'udBody', 'udMeta', 'udTrust', 'udAdminRole'].forEach(function (id) {
+      var n = $(id); if (n) n.textContent = '';
+    });
+    var lb = $('loadBanner'); if (lb) { lb.hidden = true; lb.textContent = ''; }
+    var hlog = $('historyLog'); if (hlog) hlog.hidden = true;
+    var mfc = $('mapFocusCard'); if (mfc) mfc.hidden = true;
+    var tst = $('toasts'); if (tst) tst.textContent = '';
+    var aiIn = $('aiInput'); if (aiIn) aiIn.value = '';
+    var aiCtx = $('aiCtx'); if (aiCtx) aiCtx.textContent = '지금 데이터를 확인하고 있어요…';
+    var pw = $('gatePw'); if (pw) pw.value = '';
+    try { if (MapView.inited) MapView.render(); } catch (e) {}
+  }
+  function showGate(opts) {
+    opts = opts || {};
+    State.mode = 'gate';
+    document.body.dataset.mode = 'gate';
+    clearAdminSession();
     $('appView').hidden = true;
     $('gateView').hidden = false;
     $('gateChecking').hidden = !opts.checking;
@@ -855,6 +929,7 @@
   async function loadLiveData(silent) {
     if (State.mode !== 'live' || !State.sb) return;
     var sb = State.sb;
+    var sessionUid = State.user ? State.user.id : '';
     if (!silent) { State.loadError = ''; State.loading = true; renderLoadBanner(); }
     try {
       var results = await Promise.all([
@@ -865,6 +940,8 @@
         sb.from('locked_signal_prefixes').select('*').order('prefix', { ascending: true }),
         sb.from('locked_signal_ids').select('*').order('id', { ascending: true })
       ]);
+      /* 로그아웃·계정 전환이 먼저 일어났으면 늦게 온 응답을 버린다(이전 계정 데이터 잔상 방지). */
+      if (State.mode !== 'live' || State.sb !== sb || !State.user || State.user.id !== sessionUid) return;
       if (isExpiredError(results)) { handleSessionExpired(); return; }
       var names = ['문의(support_tickets)', '댓글(signal_comments)', '신고(signal_reports)', '보정(signal_edits)', '잠금 접두사(locked_signal_prefixes)'];
       var fatal = [];
@@ -884,6 +961,7 @@
       State.prefixes = Array.isArray(results[4].data) ? results[4].data : [];
       State.lockedIds = (results[5] && !results[5].error && Array.isArray(results[5].data)) ? results[5].data : [];
       await loadStatesForEdits();
+      if (State.mode !== 'live' || State.sb !== sb || !State.user || State.user.id !== sessionUid) return;
       State.loadError = '';
     } catch (e) {
       if (isExpiredError(e)) { handleSessionExpired(); return; }
@@ -913,6 +991,7 @@
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.json();
       }).then(function (j) {
+        if (State.mode === 'gate') return;
         State.index = j;
         if (State.tab === 'stats') renderStats();
         if (State.tab === 'regions') renderRegions();
@@ -1308,6 +1387,7 @@
   function ticketMatchesStatus(t, f) {
     if (f === 'all') return true;
     if (f === 'unanswered') return !ticketHasReply(t);
+    if (f === 'burst') return isBurstTicket(t);
     return t.status === f;
   }
   function replyUi(ticketNo) {
@@ -1332,6 +1412,28 @@
         b.addEventListener('click', function () { State.filterStatus = f.value; renderTickets(); });
         box.appendChild(b);
       });
+      /* 돌발 제보 원탭 필터 칩 — 일반 사이트의 [돌발: ...] 제보만 모아 봅니다. 숫자는 미처리(접수·처리 중) 건수. */
+      var burstAll = typeScoped.filter(isBurstTicket);
+      var burstPending = burstAll.filter(ticketIsPending).length;
+      var burstOn = State.filterStatus === 'burst';
+      var bb = el('button', {
+        class: 'chip burst-chip' + (burstOn ? ' on' : '') + (burstPending ? ' has-pending' : ''),
+        type: 'button', dataset: { status: 'burst' },
+        attrs: {
+          'aria-pressed': burstOn ? 'true' : 'false',
+          title: '돌발 제보만 보기 · 미처리 ' + burstPending + '건 / 전체 ' + burstAll.length + '건',
+          'aria-label': '돌발 제보 필터 · 미처리 ' + burstPending + '건'
+        }
+      }, [
+        el('span', { class: 'burst-chip-ico', text: '🚨', attrs: { 'aria-hidden': 'true' } }),
+        el('span', { text: '돌발 제보' }),
+        el('span', { class: 'cnum' + (burstPending ? ' burst-num' : ''), text: fmtNum(burstPending) })
+      ]);
+      bb.addEventListener('click', function () {
+        State.filterStatus = State.filterStatus === 'burst' ? 'all' : 'burst';
+        renderTickets();
+      });
+      box.appendChild(bb);
     }
     var un = typeScoped.filter(function (t) { return !ticketHasReply(t); }).length;
     var badge = $('ticketUnansweredBadge');
@@ -1390,13 +1492,23 @@
   function buildTicketCard(t) {
     var isNew = !!State.newTickets[t.ticket_no];
     var sig = t.signal_id ? activeSignalById(t.signal_id) : null;
+    var burst = parseBurst(t.description);
     var sel = el('select', {
       class: 'status-select status-' + t.status, dataset: { ticket: t.ticket_no },
       attrs: { 'aria-label': t.ticket_no + ' 상태 변경' }
     }, STATUS_ORDER.map(function (st) { return el('option', { value: st, text: STATUS_LABEL[st] }); }));
     sel.value = t.status;
+    var burstBadge = burst ? el('span', {
+      class: 'burst-badge ' + burst.cls, dataset: { burst: burst.key },
+      attrs: { title: '일반 사이트 1탭 돌발 제보 · [돌발: ' + burst.label + ']' }
+    }, [
+      el('span', { class: 'bb-ico', text: burst.ico, attrs: { 'aria-hidden': 'true' } }),
+      el('span', { class: 'bb-label', text: burst.label }),
+      el('span', { class: 'bb-tag', text: '돌발' })
+    ]) : null;
     var top = el('div', { class: 'tc-top' }, [
       sel,
+      burstBadge,
       el('span', { class: 'type-pill ' + (TYPE_CLASS[t.ticket_type] || 'type-loc'), text: t.ticket_type || '기타' }),
       el('button', {
         class: 'ticket-no copy-no', type: 'button', dataset: { copyNo: t.ticket_no },
@@ -1422,11 +1534,11 @@
       }, [el('span', { html: IC.map }), el('span', { text: '지도에서 보기' })]));
     }
     return el('article', {
-      class: 'ticket-card' + (isNew ? ' is-new' : '') + (ticketHasReply(t) ? ' is-replied' : ' is-unanswered'),
+      class: 'ticket-card' + (isNew ? ' is-new' : '') + (burst ? ' is-burst' : '') + (ticketHasReply(t) ? ' is-replied' : ' is-unanswered'),
       dataset: { ticket: t.ticket_no }
     }, [
       top,
-      el('p', { class: 'tc-desc', text: t.description }),
+      el('p', { class: 'tc-desc', text: (burst && burst.body) ? burst.body : t.description }),
       el('div', { class: 'tc-meta' }, meta),
       buildTicketReplyBox(t)
     ]);
@@ -2065,7 +2177,12 @@
       ' · 초록 ' + s.green + ' / 점멸 ' + s.warn + ' / 빨강 ' + s.red + '초 · 위도 ' + s.lat + ', 경도 ' + s.lng +
       (s.locked ? ' · API 잠금' : ' · 잠금 없음') + (s.deletedAt ? ' · 삭제됨(' + fmtAbs(s.deletedAt) + ')' : '');
   }
-  function wsKey() { return 'kr_admin_ws_v1_' + (State.mode === 'demo' ? 'demo' : 'live'); }
+  /* 신호 작업 공간 키 — 실서버에서는 계정(UID)별로 분리해 다른 관리자 계정에 신호·감사 로그가 남지 않게 합니다. */
+  function wsKey() {
+    if (State.mode === 'demo') return 'kr_admin_ws_v1_demo';
+    var uid = (State.user && State.user.id) ? String(State.user.id) : 'anon';
+    return 'kr_admin_ws_v1_live_' + uid;
+  }
   function loadWorkspace() {
     var data = null;
     try { var raw = localStorage.getItem(wsKey()); if (raw) data = JSON.parse(raw); } catch (e) { data = null; }
@@ -3206,7 +3323,7 @@
   function buildAIGreeting() {
     return {
       badge: null,
-      lead: '안녕하세요! 관리자 작업 도우미예요. 로그인 상태에서 질문하면 Cloudflare Workers AI(무료 · 추가 키 0개)가 지금 대시보드 데이터를 참고해 간결하게 답하고, 연결 전이거나 문제가 있으면 이 화면 안에서 계산하는 로컬 규칙 도우미가 대신 답해요. 어떤 상태도 직접 바꾸지 않아요.',
+      lead: '안녕하세요! 관리자 작업 도우미 초록이예요. 로그인 상태에서 질문하면 Cloudflare Workers AI(무료 · 추가 키 0개)가 지금 대시보드 데이터를 참고해 간결하게 답하고, 연결 전이거나 문제가 있으면 이 화면 안에서 계산하는 로컬 규칙 도우미가 대신 답해요. 어떤 상태도 직접 바꾸지 않아요.',
       lines: [
         { dot: 'green', text: '지금 컨텍스트: ' + aiContextText() }
       ],
@@ -3740,9 +3857,19 @@
   function pushAIPending() {
     var box = $('aiMsgs'); if (!box) return;
     var wrap = el('div', { class: 'ai-msg bot ai-pending' });
-    var bubble = el('div', { class: 'ai-bubble has-badge' });
-    bubble.appendChild(el('span', { class: 'ai-badge lg-ai', text: AI_BADGE }));
-    bubble.appendChild(el('p', { class: 'ai-lead', text: 'Workers AI가 답변을 만들고 있어요…' }));
+    var bubble = el('div', { class: 'ai-bubble has-badge ai-pend' });
+    var ava = el('img', { class: 'choroki ai-pend-ava', alt: '', attrs: { 'aria-hidden': 'true' } });
+    ava.src = CHOROKI_AVA;
+    bubble.appendChild(el('div', { class: 'ai-pend-row' }, [
+      ava,
+      el('div', { class: 'ai-pend-t' }, [
+        el('div', { class: 'ai-pend-top' }, [
+          el('b', { class: 'ai-pend-name', text: '초록이' }),
+          el('span', { class: 'ai-badge lg-ai', text: AI_BADGE })
+        ]),
+        el('p', { class: 'ai-lead', text: '초록이가 확인 중…' })
+      ])
+    ]));
     wrap.appendChild(bubble);
     box.appendChild(wrap);
     box.scrollTop = box.scrollHeight;
@@ -3783,7 +3910,9 @@
     /* 질문에 신호 ID가 있을 때만 공개 샤드를 온디맨드로 받아 위치를 컨텍스트에 싣는다. */
     var lookups = [];
     try { lookups = await lookupSignalsForQuestion(q); } catch (e) { lookups = []; }
+    if (State.mode === 'gate') { AI.pending = false; return; }
     var res = await askWorkersAI(q, lookups);
+    if (State.mode === 'gate') { AI.pending = false; return; }
     removeAIPending();
     AI.pending = false;
     if (res.ok) {
@@ -6711,6 +6840,13 @@
     });
   }
 
+  /* 초록이 마스코트 이미지(src 비어 있는 img 에 data URI 주입) — 버튼·사이드바·헤더 */
+  function initChorokiAssets() {
+    ['aiFabAva', 'aiSideAva', 'aiHeadAva', 'upCardAva'].forEach(function (id) {
+      var im = $(id); if (im && !im.getAttribute('src')) { try { im.src = CHOROKI_AVA; } catch (e) {} }
+    });
+  }
+
   async function restoreSession() {
     if (location.hash === '#demo') {
       if (DEMO_ALLOWED) { enterDemo(); return; }
@@ -6729,6 +6865,7 @@
 
   function boot() {
     bindEvents();
+    initChorokiAssets();
     updateDemoVisibility();
     if (!initSupabase()) {
       showGate({ message: 'Supabase 공개 설정을 불러오지 못했어요. 아래 "연결 대상"에서 공개 URL·publishable 키를 확인해 주세요.', info: false });
