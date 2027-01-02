@@ -348,6 +348,85 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-3)
 .map-jump-btn:hover { background: rgba(56, 139, 253, .22); }
 .tc-time { margin-left: auto; font-size: 11.5px; color: var(--subtle); white-space: nowrap; }
 
+/* ── 문의 탭 정리: 상태 필터 · 미답변 배지 · 카드 매타 · 운영팀 답장 박스 ── */
+.ticket-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-width: 0; }
+.ticket-status-chips { flex: 1 1 auto; min-width: 0; }
+.ticket-type-chips { margin-bottom: 2px; }
+.tstat-chip { gap: 5px; }
+.tstat-chip .cnum.unread-num { font-size: 10.5px; font-weight: 750; color: #FFB07A; background: rgba(240, 136, 62, .20); border-radius: 99px; padding: 1px 6px; }
+.tstat-unanswered:not(.on) { border-color: rgba(240, 136, 62, .42); color: #F0883E; background: rgba(240, 136, 62, .08); }
+.unanswered-badge {
+  flex: 0 0 auto; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border-radius: 99px;
+  font-size: 11.5px; font-weight: 750; color: #FFB07A; background: rgba(240, 136, 62, .13);
+  border: 1px solid rgba(240, 136, 62, .45); white-space: nowrap;
+}
+.unanswered-badge.zero { color: var(--muted); background: var(--surface); border-color: var(--line); }
+.ticket-card { gap: 9px; padding: 14px 15px; }
+.ticket-card.is-unanswered { border-left: 3px solid rgba(240, 136, 62, .62); }
+.ticket-card.is-replied { border-left: 3px solid rgba(34, 197, 94, .42); }
+.tc-top { gap: 6px 7px; }
+.ticket-no.copy-no {
+  display: inline-flex; align-items: center; gap: 3px; height: 24px; padding: 0 6px; border-radius: 7px;
+  border: 1px solid transparent; background: transparent; font-family: var(--mono); font-size: 11px;
+  color: var(--muted); letter-spacing: 0; white-space: nowrap; max-width: 100%;
+}
+.ticket-no.copy-no:hover { color: var(--ink-2); border-color: var(--line); background: var(--surface-2); }
+.ticket-no .copy-ico { display: inline-flex; opacity: .55; }
+.ticket-no .copy-ico svg { width: 10px; height: 10px; }
+.ticket-card .tc-desc { font-size: 14.5px; line-height: 1.6; }
+.ticket-card .tc-meta { padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.tr-box {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 11px; border-radius: 11px; min-width: 0;
+  border: 1px solid rgba(56, 139, 253, .28);
+  background: linear-gradient(180deg, rgba(56, 139, 253, .09), rgba(56, 139, 253, .025));
+}
+.tr-box.has-reply {
+  border-color: rgba(34, 197, 94, .30);
+  background: linear-gradient(180deg, rgba(34, 197, 94, .09), rgba(34, 197, 94, .02));
+}
+.tr-head { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
+.tr-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 750; color: #79C0FF; }
+.tr-badge.editing { color: #A5B4FC; }
+.tr-box.has-reply .tr-badge { color: #3FB950; }
+.tr-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
+.tr-time { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.tr-text { margin: 0; font-size: 13.5px; line-height: 1.58; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tr-edit-btn {
+  height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface);
+  color: var(--ink-2); font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; white-space: nowrap;
+}
+.tr-edit-btn:hover { border-color: rgba(56, 139, 253, .55); color: #79C0FF; background: rgba(56, 139, 253, .12); }
+.tr-input {
+  width: 100%; min-height: 78px; resize: vertical; padding: 9px 10px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink);
+  font: inherit; font-size: 13.5px; line-height: 1.55; letter-spacing: -.01em;
+}
+.tr-input::placeholder { color: var(--subtle); }
+.tr-input:focus { outline: 2px solid rgba(56, 139, 253, .28); outline-offset: 0; border-color: rgba(56, 139, 253, .65); background: var(--surface); }
+.tr-count { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.tr-count.near { color: var(--amber-deep); }
+.tr-count.over { color: var(--red-deep); }
+.tr-tpls { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip.tr-tpl { height: 28px; padding: 0 9px; font-size: 11.5px; font-weight: 650; border-radius: 99px; }
+.tr-actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.tr-send {
+  height: 36px; padding: 0 13px; border-radius: 9px; font-size: 12.5px; font-weight: 750;
+  border: 1px solid transparent; display: inline-flex; align-items: center; white-space: nowrap;
+}
+.tr-send.primary { background: var(--green-deep); color: #fff; }
+.tr-send.primary:hover { background: #3FB950; }
+.tr-send.resolve { background: var(--surface); color: #79C0FF; border-color: rgba(56, 139, 253, .45); }
+.tr-send.resolve:hover { background: rgba(56, 139, 253, .14); }
+.tr-send:disabled { opacity: .55; cursor: default; }
+.tr-cancel { height: 36px; margin-left: auto; padding: 0 10px; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 12px; font-weight: 650; }
+.tr-cancel:hover { color: var(--ink-2); background: var(--surface-2); }
+.tr-err { margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--red-deep); background: rgba(248, 81, 73, .10); border: 1px solid rgba(248, 81, 73, .35); border-radius: 8px; padding: 6px 8px; overflow-wrap: anywhere; }
+
+/* ── 회원 상세 문의 항목의 운영팀 답장 한 줄 요약 ── */
+.ud-reply-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.ud-reply-badge { flex: 0 0 auto; font-size: 10px; font-weight: 750; color: #3FB950; background: rgba(34, 197, 94, .12); border-radius: 99px; padding: 1px 6px; }
+.ud-reply-text { min-width: 0; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ─────────── ② 댓글·신고 카드 ─────────── */
 .comment-card {
   display: flex; flex-direction: column; gap: 9px; padding: 13px 15px; min-width: 0;
@@ -624,6 +703,13 @@ body[data-mode="gate"] .ai-fab { display: none; }
 .ai-act:hover { background: rgba(56, 139, 253, .22); }
 .ai-act.gray { border-color: var(--line); background: var(--surface); color: var(--ink-2); }
 .ai-act.gray:hover { background: var(--surface-3); }
+/* AI 실행 버튼 — exec(확인 후 실행) · run(다시 체크) · go(탭 이동) */
+.ai-act.exec { border-color: rgba(34, 197, 94, .50); background: rgba(34, 197, 94, .14); color: #3FB950; }
+.ai-act.exec:hover { background: rgba(34, 197, 94, .24); }
+.ai-act.run { border-color: rgba(210, 153, 34, .50); background: rgba(210, 153, 34, .14); color: var(--amber-deep); }
+.ai-act.run:hover { background: rgba(210, 153, 34, .24); }
+.ai-act.go { border-color: var(--line); background: var(--surface); color: var(--ink-2); }
+.ai-act.go:hover { background: var(--surface-3); }
 .ai-time { font-size: 10.5px; color: var(--subtle); padding: 0 2px; }
 .ai-draft { margin-top: 7px; padding: 10px 11px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; font-size: 12.3px; line-height: 1.65; white-space: pre-wrap; color: var(--ink); overflow-wrap: anywhere; }
 /* ── 작업 도우미 AI · 신호 위치 미니 지도 카드 ── */
@@ -1091,4 +1177,26 @@ body.user-drawer-open { overflow: hidden; }
   }
   .user-drawer.open { transform: none; }
   .ud-body { padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); }
+}
+
+/* ── 문의 탭답장 UI 모바일(390px) ── */
+@media (max-width: 760px) {
+  .ticket-head { gap: 6px; margin-bottom: 6px; }
+  .ai-act { height: 32px; padding: 0 10px; font-size: 12px; }
+  .unanswered-badge { height: 30px; padding: 0 9px; font-size: 11.5px; }
+  .ticket-status-chips .chip { height: 36px; padding: 0 11px; font-size: 12px; }
+  .ticket-no.copy-no { height: 26px; padding: 0 5px; font-size: 10.5px; }
+  .ticket-card { gap: 8px; }
+  .ticket-card .tc-desc { font-size: 13.5px; }
+  .tr-box { padding: 9px 10px; gap: 7px; }
+  .tr-input { font-size: 16px; line-height: 1.45; min-height: 82px; }
+  .chip.tr-tpl { height: 32px; padding: 0 10px; font-size: 11.5px; }
+  .tr-edit-btn { height: 34px; padding: 0 11px; }
+  .tr-actions { gap: 6px; }
+  .tr-send { flex: 1 1 auto; height: 42px; justify-content: center; font-size: 13px; padding: 0 10px; }
+  .tr-cancel { flex: 1 1 100%; height: 38px; margin-left: 0; }
+}
+@media (max-width: 370px) {
+  .ticket-status-chips .chip { padding: 0 9px; font-size: 11.5px; }
+  .unanswered-badge { font-size: 11px; padding: 0 8px; }
 }

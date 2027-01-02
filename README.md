@@ -85,7 +85,7 @@
 
 - **요약 카드 4종**(클릭하면 해당 탭 이동): 미처리 문의(접수+처리 중) · 검토 대기 댓글 · 오늘 보정 수 · API 잠금 신호(활성 접두사+개별 ID).
 - **탭 7개**
-  1. `문의·제보` — `support_tickets`, 유형 필터, 상태 셀렉트 `접수(open)`→`처리 중(in_review)`→`완료(resolved)`(+종료 closed), 신호 ID 클릭 = 복사 + 토스트, `지도에서 보기` 버튼.
+  1. `문의·제보` — `support_tickets`, **상태 필터 칩(`전체 / 미답변 / 접수 / 처리 중 / 완료`) + 미답변 건수 배지** + 유형 필터, 카드 상단 메타(상태 배지 · 유형 칩 · 복사 가능한 접수번호 · 시간), 본문 → 연결 신호 코드 → **운영팀 답장 박스**(빠른 템플릿 3개 · 글자 수 1~500자 · `답장 보내기` · `답장 + 완료 처리` · `답장 수정`), 상태 셀렉트 `접수(open)`→`처리 중(in_review)`→`완료(resolved)`(+종료 closed), 신호 ID 클릭 = 복사 + 토스트, `지도에서 보기` 버튼.
   2. `댓글·신고` — `signal_comments`/`signal_reports`, `hidden_pending_review` 우선 정렬, **`공개 복구`**(visible + report_count 0 + 신고 기록 삭제) / **`숨김 유지`**(removed) / `숨김 검토로`, 신고 사유 목록.
   3. `최근 보정` — `signal_edits`, 닉네임·신호 ID·변경 값(초록/점멸/빨강/주기)·**신뢰도**(signal_states.confirm_count 기준 높음≥3·보통2·낮음1)·**이상값 경고**(초록 8~90초 · 빨강 15~180초 · 점멸 3~20초 · 주기 30~240초 밖).
   4. `지도·신호` — 아래 3장.
@@ -93,6 +93,12 @@
   6. `운영진` — 최고관리자(`admin`) 전용 **부관리자 이메일 초대·해제** (아래 3-1).
   7. `주요 지역` — **주요 지역(상단 지역 칩·전국 현황 바로가기) 편집·저장** → 일반 사이트(kr-signal)에 실시간 반영 (아래 3-1).
 - **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 7탭 바(390px에서는 탭 바를 가로로 스크롤), 모바일 390×844에서 가로 오버플로 0.
+
+### 문의 답장 · 문의 탭 UI 개선 (2027-01-02)
+- **운영팀 답장 (`support_tickets.admin_reply`)**: 각 문의 카드 안의 `운영팀 답장` 박스에서 1~500자 답장을 작성해 `답장 보내기`(상태 유지) 또는 `답장 + 완료 처리`(상태 `resolved` 함께)로 저장합니다. 저장 호출은 `update({ admin_reply, admin_replied_at, admin_replied_by, status? }).eq('ticket_no', …).select('*').maybeSingle()` 이며, DB 트리거가 `admin_replied_at/by` 를 서버에서 덮어씁니다. 이미 답장이 있으면 내용·시각·`답장 수정` 버튼을 보여 주고, 수정 모드에는 `취소` 가 있습니다. 빠른 템플릿(`확인했습니다. 반영할게요` · `현장 확인 후 업데이트했습니다` · `추가 정보가 필요해요`)을 누르면 입력칸에 바로 채워집니다. 글자 수(`N / 500`) 실시간 표시·빈 값/500자 초과 차단, 답장 내용은 `textContent` 로만 렌더합니다(XSS 방지).
+- **SQL 미적용 방어**: `admin_reply` 컬럼/권한이 아직 없어 `42703` · `PGRST204` · `42501` 오류가 오면 `support_tickets_self_service_and_replies.sql 적용 후 답장할 수 있어요` 라고 카드와 토스트에 안내하고 입력한 초안은 그대로 둡니다. 이때도 기존 상태 변경(`update({ status })`)은 정상 동작합니다.
+- **실시간**: 다른 관리자가 답장하면 `운영팀이 문의에 답장했어요`, 사용자가 본문을 수정하면 `사용자가 문의를 수정했어요`, 사용자가 문의를 삭제하면 `사용자가 문의를 삭제했어요` 토스트와 함께 카드가 즉시 갱신/제거됩니다. 회원 상세 서랍의 문의 타임라인에도 답장 한 줄 요약(`운영팀 답장` 배지 + 80자)이 보이고, 열려 있는 회원 상세에서 문의가 삭제되면 타임라인과 문의 수에서 빠집니다.
+- **문의 탭 UI**: 상태 필터 5종(유형 필터와 조합 가능)과 눈에 띄는 `미답변 N건` 배지, 카드 상단 메타 순서(상태 배지 → 유형 칩 → 복사 가능한 접수번호 → 시간), 헤어라인으로 구분한 본문 → 연결 신호 → 운영팀 답장 박스 흐름으로 정리했습니다. 390px 모바일에서는 상태 칩 가로 스크롤·입력칸 16px·버튼 터치 높이 42px로 겹침/가로 넘침이 없습니다.
 
 ### 실시간 공공 API 연동 상태 모니터 (읽기 전용 · 다크 옵스 콘솔)
 - **위치**: 로그인한 관리자 화면의 요약 카드 바로 아래 `#apiStatusPanel` (모든 탭에서 항상 표시 · `READ-ONLY` 태그).
@@ -141,7 +147,9 @@
 - **AI 쓰기 안전장치(제안 → 관리자 확인 모달 → 실행)**: 작업 도우미 AI는 어떤 상태도 직접 바꾸지 않습니다. `되돌리기 제안 (N)`을 누르면 **확인 모달**(대상·내용·되돌리면 이전 값·감사 로그 안내)만 뜨고 아무것도 바뀌지 않습니다. 모달의 **`확인 후 실행`**을 눌러야 `undoLast({ viaAI: true, confirmed: true })`가 실행되며, `확인` 없이 AI 경로로 호출하면 코드가 거부합니다. 실행 결과는 감사 로그에 `되돌리기 · AI 제안 → 관리자 확인 실행`(누가·언제·이전 값)으로 기록됩니다. `취소`/배경 클릭/Escape는 상태 변화 없이 닫힙니다. (지도 도구 모음의 Undo는 관리자가 직접 누르는 버튼이라 바로 실행됩니다.) `신호등 추가` 칩은 추가 입력 폼을 여는 이동 동작일 뿐 저장하지 않습니다(저장은 관리자가 [신호 추가]를 눌러야 적용).
 - 모든 응답은 즉시 재계산되어 실시간 변경·되돌리기 결과가 다음 답변에 반영됩니다.
 - **신호 위치 질문(sg-·cw-·osm-·tgis-·레거시 c-/s-/o- ID → 지역·좌표 lookup)**: 질문에 신호 ID 가 있을 때만 `homy-ppd/kr-signal` 공개 샤드(`data/shards/<코드>.json` · 레거시 `eco-legacy.json`)를 온디맨드로 받아(세션 내 캐시 `SIGNAL_SHARD_CACHE`) 해당 행의 좌표·도로명·지번·지역 라벨을 찾아 `context.signalLookup` 에 넣습니다. 공개 샤드 경로는 **jsDelivr(`cdn.jsdelivr.net/gh/homy-ppd/kr-signal@main/data/`) → `raw.githubusercontent.com/homy-ppd/kr-signal/main/data/` → GitHub Pages** 순으로 시도합니다(라이브 `kr-signal` Pages 는 번들 `data.json` 만 제공해 `data/shards/*.json` 은 404). AI 가 `전북 전주시 덕진구 · 송천동2가 1325-5 부근(위도 35.87503, 경도 127.12722) · 도로명 세병로` 와 공유 링크 `https://homy-ppd.github.io/kr-signal/?signal=<id>` 를 근거로 답하고, 없는 ID·조회 실패·`api-seoul-*`(정적 좌표 없음)는 추측하지 않고 없다고 답합니다. `tickets`·`pendingComments`·`recentEdits` 각 항목에도 `signal_region` 라벨이 붙고 상단 문구는 **`작업 신호 N개`** 로 표시합니다. **Worker `/api/ai/admin` 은 클라이언트 `context` 문자열을 시스템 프롬프트에 그대로 붙이므로 수정·재배포하지 않았습니다.**
-- **안전한 마크다운 렌더(`renderAIMarkdown`)**: AI 답변(Workers AI·로컬 규칙 공통 `pushAIBot` lead)에서 `**굵게**` → `strong`, `` `코드` `` → `code`, 줄머리 `* `·`- ` → `ul.ai-md-list li`, 빈 줄 단락 → `p.ai-md-p`, 개행을 **DOM 노드(textContent)만으로** 조립합니다(HTML 태그는 글자 그대로 표시 · XSS 없음). 스타일은 다크 옵스 테마의 `.ai-md` 계열.
+- **AI "확인 후 원클릭 실행" 버튼**: 답변 아래에 상황에 맞는 실행 버튼을 자동 제안합니다(최대 4개 · 실제 탭/기존 관리자 함수만 연결). API 상태/오류 질문 → **`API 상태 다시 체크`**(`apiRefresh(true)` 실제 재조회 후 결과 요약을 채팅에 보고) · **`통계·잠금 탭 열기`**; 문의(`KR-…`) 언급 → **`문의·제보 탭 열기`** · **`처리 중으로 변경`** · **`완료 처리`**; 검토 대기 댓글 언급 → **`댓글·신고 탭 열기`** · **`공개 복구`** · **`숨김 유지`** / **`숨김 처리`**; 답장/초안 → **`답장 초안 그대로 보내기`**. 쓰기 버튼은 클릭 시 기존 확인 모달(`확인 후 실행`)을 띄우고 확인을 눌러야 `onTicketStatusChange` · `moderateComment` · `sendTicketReply` 가 실행됩니다 — AI 가 클릭 없이 DB 를 바꾸는 경로는 없습니다. `"너가 해결해봐"` · `"직접 해줘"` 요청이나 `"읽기 전용이라 못 해요"` 답변에는 `제가 바로 실행할 수 있는 버튼을 준비했어요 (확인 후 실행).` 문구와 함께 현 상태 기준 버튼을 붙입니다(로컬 규칙 `buildSolveResponse` + 답변 후처리).
+- **환각 방어(회원 신뢰 등급 등 없는 기능 금지)**: AI 컨텍스트에 탭별 실제 가능/불가능 기능 `tabCapabilities` 와 `capabilitiesNote` 를 함께 싣습니다(`회원` 탭 = 목록·이메일·닉네임·가입일·활동 내역 열람 전용으로 신뢰 등급/승인/권한 변경·수정 이력 설정 UI 없음, `최근 보정` = 보정 내역 확인·이상값 점검·보정 삭제 등). `"신뢰 가능"` · `"신뢰 등급"` · `"승인"` 같은 질문에는 `현재 콘솔에는 별도의 '회원 신뢰 등급' 설정 기능이 아직 없어요.` 라고 정직하게 답하고 **`회원 탭 열기`** · **`보정·이력 탭 열기`** 두 버튼만 붙입니다(로컬 규칙 + Workers AI 답변 후처리로 허위 설정 안내를 교정).
+- **안전한 마크다운 렌더(`renderAIMarkdown`)**:AI 답변(Workers AI·로컬 규칙 공통 `pushAIBot` lead)에서 `**굵게**` → `strong`, `` `코드` `` → `code`, 줄머리 `* `·`- ` → `ul.ai-md-list li`, 빈 줄 단락 → `p.ai-md-p`, 개행을 **DOM 노드(textContent)만으로** 조립합니다(HTML 태그는 글자 그대로 표시 · XSS 없음). 스타일은 다크 옵스 테마의 `.ai-md` 계열.
 - Worker 503 등의 폴백(`answerAIFree`)에서도 질문에 ID 가 있으면 같은 lookup 으로 위치·공유 링크를 로컬 규칙 답변으로 보여 주고, lookup 이 없으면 찾지 못했다고 정직하게 안내합니다.
 
 ### 댓글·신고 탭 안내문(.hint) 레이아웃 수정
@@ -279,6 +287,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내 · 라이브 배포·게이트 보안): **123 passed / 0 failed** (`users_report.json`)
   - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0·다크 옵스 앱 아이콘/PWA 메타·manifest 파싱): **84 passed / 0 failed** (`live_report.json`)
   - `kr-signal-admin-verify/verify_aifix.py` — **댓글 권한 SQL · 힌트 레이아웃 · AI 신호 위치 lookup · 마크다운 렌더 신규 검증**(정적 SQL pglast · 390px .hint · 컨텍스트 signalLookup/signal_region · 온디맨드 샤드 조회·세션 캐시·폴백 · 마크다운/XSS · Worker 503 폴백 · 라이브 배포 반영 + 라이브 캡처 2장): **83 passed / 0 failed** (`aifix_report.json`)
+  - `kr-signal-admin-verify/verify_ticket_reply.py` — **문의 답장 · 문의 탭 UI · AI 확인 후 원클릭 실행 버튼 · 환각 방어 검증**(정적 · 데모 1280/390 · 실서버 fake · SQL 미적용 42703/PGRST204/42501 · realtime · AI 버튼/모달/취소/실행/API 재체크/신뢰 등급 안내): **128 passed / 0 failed** (`ticket_reply_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
@@ -289,6 +298,9 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `/workspace/browser/kr-admin-live-comments-hint-390.png` — 라이브 390×844(@2x), 댓글·신고 탭 `.hint` 정상 표시(코드 inline · 3줄 줄바꿈 · 가로 넘침 0)
   - `/workspace/browser/kr-admin-live-ai-location.png` — 라이브 1280×900, 작업 도우미 AI `sg-52113-caa378 어디쯤 신호등이야?` → 지역·좌표·공유 링크 답변 + 굵은 글씨/코드/불릿 렌더 (라이브 빌드 · fake 인증 · Worker 응답 목업, 샤드 조회는 실제 공개 데이터)
   - `/workspace/browser/kr-admin-fix-hint-390-demo.png` — 로컬 데모 빌드 390×844(@2x), 댓글·신고 탭 `.hint` (보조 캡처)
+  - `/workspace/browser/kr-admin-ticket-reply-desktop.png` — 1280×900, 데모 문의·제보 탭(상태 필터 · 미답변 배지 · 답장 표시 카드 + 편집 중 카드)
+  - `/workspace/browser/kr-admin-ticket-reply-mobile.png` — 390×844(@2x), 데모 문의·제보 탭(답장 입력칸 · 템플릿 · 버튼) 
+- **문의 답장 SQL 안내**: `admin_reply` · `admin_replied_at` · `admin_replied_by` 컬럼과 UPDATE/DELETE 정책·트리거(`support_tickets_self_service_and_replies.sql`)는 `kr-signal` 쪽 작업에서 작성하며, 이 저장소에는 SQL 을 중복 생성하지 않았습니다. 사용자가 SQL Editor 에서 실행하기 전까지 답장 전송은 "support_tickets_self_service_and_replies.sql 적용 후 답장할 수 있어요" 안내와 함께 멈추고 상태 변경은 정상 동작합니다.
 - 커버 범위
   - **A 정적**: 비밀번호/비밀키 하드코딩 없음, 공개 메타·카카오 자리표시자, `ENABLE_DEMO_PREVIEW`·`IS_LOCAL_HOST` 가드, 소프트 삭제(`deletedAt`)·복구·감사 로그·AI 확인 모달 정적 점검, `doUndo` 가 `undoLast` 를 직접 부르지 않음, `private:true` 채널, SQL 구성요소(7-b realtime.messages RLS · RPC/뷰/스토리지 쿼리 포함)·UUID 추측 금지·미실행 표기, 전체 번들 service_role/sb_secret/JWT 값 없음, README 보안 체크리스트, index.json 동일성 + **AI 업그레이드 정적 점검**(`POST /api/ai/admin` · Bearer 토큰 · 배지 3종 · 정직 폴백 · 컨텍스트 6,000자 · history 12메시지 · live 전용 호출 · 쓰기 확인 모달 유지) + **보정 삭제 정적 점검**(2단계 확인 모달 · `admin_delete_calibration` RPC · SQL 미적용 안내 · signal_edits 삭제/update 없음) + **SQL3 정적**(`allow_calibration_delete.sql` idempotent · is_moderator DELETE 정책 · RPC security definer · 감사 로그 1줄 · append-only · 중립 문구) + 배포 저장소(deploy) 반영·`ENABLE_DEMO_PREVIEW=false` 유지.
   - **B 데스크톱 데모**: 게이트(외부 요청 0) → 배지 → 카드 4값(6/3/오늘/4) → 유형 필터 → 상태 3단계 변경 → 신호 ID 복사(실제 클립보드) → 지도에서 보기 → 댓글 우선 정렬·공개 복구/숨김 유지(요약·신고 수 즉시 갱신) → 보정 신뢰도·이상값 2건 → 통계 14개 시도 막대·잠금 4개 → 지도 마커 7개·목록 이동·**추가(지도 클릭 좌표)→수정** → **AI 4기능(요약/이상값/초안+복사/되돌리기 안내) + 「오프라인 규칙 폴백」 배지** → **AI 쓰기 안전장치: 되돌리기 제안 → 확인 모달(대상·이전 값·감사 로그) → 취소(상태 변화 0) → 재제안 → 확인 후 실행** → 감사 로그 1행(누가·언제·이전 값·AI 제안 확인 실행) → **보정 삭제: [삭제] → 2단계 확인 모달(신호 ID·지역·기존 초록/점멸/빨강·"원본 기본값으로 돌아가며 감사 로그에 남습니다") → 취소(상태 변화 0) → 확인 후 실행 → 기록 3건 「삭제됨」 배지 + reset 감사 기록 1건 추가(총 11건, 기록 삭제 0) · 요약 카드(오늘 보정 수) 감소 · 이상값 경고 2→1 · 변경 이력 감사 로그** → **지도·신호 상세 보정 삭제(공유 보정값 박스 → 확인 모달 → 실행 시 박스 숨김·reset 1건 추가)** → **소프트 삭제(deletedAt·deletedBy·목록/마커 숨김·복구 대기 목록) → Undo 복구 → 재삭제 → 복구 버튼** → 감사 로그 삭제/복구 행(누가·언제·이전 값) → 시뮬레이션 2회(토스트·요약·신규 배지·안읽음 점) → XSS(문의·닉네임·본문 3종, 실행 0·img 0) → 탭별 오버플로 0 → 콘솔/pageerror/외부 요청 0.

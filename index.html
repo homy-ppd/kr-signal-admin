@@ -239,8 +239,12 @@
 
       <!-- ① 문의·제보 -->
       <section class="panel" id="panel-tickets" aria-label="문의·제보">
-        <div class="chips" id="ticketChips" role="group" aria-label="문의 유형 필터"></div>
-        <p class="hint"><span class="hint-dot" aria-hidden="true">i</span> 신호 ID를 누르면 복사돼요. 초록불 지도 검색창에 붙여넣으면 해당 신호를 바로 확인할 수 있어요.</p>
+        <div class="ticket-head">
+          <div class="chips ticket-status-chips" id="ticketStatusChips" role="group" aria-label="문의 상태 필터"></div>
+          <span class="unanswered-badge" id="ticketUnansweredBadge" title="운영팀 답장을 아직 보내지 않은 문의">미답변 0건</span>
+        </div>
+        <div class="chips ticket-type-chips" id="ticketChips" role="group" aria-label="문의 유형 필터"></div>
+        <p class="hint"><span class="hint-dot" aria-hidden="true">i</span> 카드에서 바로 <b>운영팀 답장</b>을 보내고 <b>답장 + 완료 처리</b>로 마감할 수 있어요 · 신호 ID·접수번호를 누르면 복사돼요.</p>
         <div class="list" id="ticketList"></div>
       </section>
 

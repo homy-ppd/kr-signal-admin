@@ -28,6 +28,18 @@
   var TICKET_TYPES = ['신호 위치·누락', '시간 오차', 'API 잠금 신호 오류', '댓글·악용 신고', '기능 건의'];
   var STATUS_LABEL = { open: '접수', in_review: '처리 중', resolved: '완료', closed: '종료' };
   var STATUS_ORDER = ['open', 'in_review', 'resolved', 'closed'];
+  /* 문의 탭 상태 필터 — 미답변(운영팀 답장 없음)을 맨 앞에 두어 바로 처리할 문의를 찾기 쉽게 합니다. */
+  var TICKET_STATUS_FILTERS = [
+    { value: 'all', label: '전체' },
+    { value: 'unanswered', label: '미답변' },
+    { value: 'open', label: '접수' },
+    { value: 'in_review', label: '처리 중' },
+    { value: 'resolved', label: '완료' }
+  ];
+  /* 운영팀 답장 — support_tickets.admin_reply (1~500자) · 자주 쓰는 빠른 답변 템플릿 */
+  var REPLY_MAX = 500;
+  var REPLY_TEMPLATES = ['확인했습니다. 반영할게요', '현장 확인 후 업데이트했습니다', '추가 정보가 필요해요'];
+  var REPLY_SQL_MSG = 'support_tickets_self_service_and_replies.sql 적용 후 답장할 수 있어요';
   var TYPE_CLASS = { '신호 위치·누락': 'type-loc', '시간 오차': 'type-time', 'API 잠금 신호 오류': 'type-api', '댓글·악용 신고': 'type-abuse', '기능 건의': 'type-idea' };
   var MOD_LABEL = { visible: '공개', hidden_pending_review: '검토 대기', removed: '숨김 확정' };
   var TABS = {
@@ -75,7 +87,9 @@
 
   var State = {
     mode: 'gate', user: null, role: '', sb: null, channel: null,
-    tab: 'tickets', filterType: 'all', filterComment: 'all',
+    tab: 'tickets', filterType: 'all', filterComment: 'all', filterStatus: 'all',
+    ticketReply: {},      // ticket_no → { editing, text, busy, error } (운영팀 답장 편집 상태)
+    replyFocusNo: null,
     tickets: [], comments: [], reports: [], edits: [], statesById: {}, prefixes: [], lockedIds: [],
     index: null, indexError: '', loadError: '', loading: false,
     unseen: { tickets: 0, comments: 0, edits: 0 },
@@ -104,7 +118,7 @@
     }
   };
 
-  var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '', pending: false, history: [], lastMode: '' };
+  var AI = { open: false, greeted: false, lastDraft: '', lastDraftTicket: '', pending: false, history: [], lastMode: '', lastQuestion: '' };
   /* ── 작업 도우미 AI 업그레이드 ──
      · 로그인(live) 상태의 자유 질문은 Worker 의 POST /api/ai/admin (Cloudflare Workers AI · 0원)로 보낸다.
        요청에는 Supabase 세션 토큰(Authorization: Bearer)과 대시보드 요약 컨텍스트를 함께 싣는다.
@@ -119,6 +133,12 @@
   var AI_TIMEOUT_MS = 20000;
   var AI_HISTORY_MAX_MESSAGES = 12;
   var AI_CONTEXT_MAX_CHARS = 6000;
+  /* 작업 도우미 AI — "확인 후 원클릭 실행" 액션 버튼
+     · AI 는 어떤 변경도 스스로 실행하지 않는다. 버튼을 누르면 기존 관리자 함수(로그인·권한 검증 포함)로 실행한다.
+     · 쓰기 작업(상태 변경·댓글 숨김/복구·답장 저장)은 반드시 확인 모달에서 [확인 후 실행]을 눌러야 반영된다.
+     · 답변당 실행 버튼은 최대 4개(기존 버튼 포함)로 제한한다. */
+  var AI_ACTIONS_MAX = 4;
+  var AI_EXEC_NOTE = '제가 바로 실행할 수 있는 버튼을 준비했어요 (확인 후 실행).';
 
   var MapView = {
     inited: false, mode: 'offline', container: null, domLayer: null,
@@ -554,6 +574,7 @@
     State.mode = 'live';
     State.user = user; State.role = role;
     State.loadError = ''; State.loading = true;
+    State.ticketReply = {}; State.filterStatus = 'all'; State.replyFocusNo = null;
     showApp();
     setupAccountUI();
     setRealtime('connecting');
@@ -583,7 +604,8 @@
     State.newTickets = {}; State.newComments = {}; State.newEdits = {};
     State.unseen = { tickets: 0, comments: 0, edits: 0 };
     State.selectedTicketNo = null;
-    State.filterType = 'all'; State.filterComment = 'all';
+    State.filterType = 'all'; State.filterComment = 'all'; State.filterStatus = 'all';
+    State.ticketReply = {}; State.replyFocusNo = null;
     State._prevSummary = null;
     buildDemoData();
     buildDemoTeamAndRegions();
@@ -613,7 +635,11 @@
       region: raw.region ? String(raw.region) : '',
       status: st,
       user_id: raw.user_id ? String(raw.user_id) : '',
-      created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString()
+      created_at: raw.created_at ? String(raw.created_at) : new Date().toISOString(),
+      updated_at: raw.updated_at ? String(raw.updated_at) : '',
+      admin_reply: raw.admin_reply != null ? String(raw.admin_reply) : '',
+      admin_replied_at: raw.admin_replied_at ? String(raw.admin_replied_at) : '',
+      admin_replied_by: raw.admin_replied_by ? String(raw.admin_replied_by) : ''
     };
   }
   function normalizeComment(raw) {
@@ -696,7 +722,7 @@
       { ticket_no: tno(34, 'C9MD'), ticket_type: 'API 잠금 신호 오류', description: '울산 삼산로 실시간 신호가 5분째 「연동 지연」으로만 떠요.', signal_id: 'api-ulsan-demo-1', region: '울산광역시 남구', status: 'open', created_at: ago(34) },
       { ticket_no: tno(52, 'D2RF'), ticket_type: '댓글·악용 신고', description: '같은 사람이 같은 교차로에 광고성 글을 여러 번 올려요.', signal_id: 'sg-28237-77aa10', region: '인천광역시 남동구', status: 'in_review', created_at: ago(52) },
       { ticket_no: tno(95, 'E8TN'), ticket_type: '기능 건의', description: '숨김 처리한 제보를 다시 확인할 수 있는 목록이 있으면 좋겠어요.', signal_id: '', region: '전북특별자치도 전주시 덕진구', status: 'in_review', created_at: ago(95) },
-      { ticket_no: tno(180, 'F4WP'), ticket_type: '시간 오차', description: '신호 주기가 바뀐 것 같아 다시 쟀어요. 28/6/62로 맞췄어요.', signal_id: 's-132', region: '전북특별자치도 전주시 덕진구', status: 'resolved', created_at: ago(180) },
+      { ticket_no: tno(180, 'F4WP'), ticket_type: '시간 오차', description: '신호 주기가 바뀐 것 같아 다시 쟀어요. 28/6/62로 맞췄어요.', signal_id: 's-132', region: '전북특별자치도 전주시 덕진구', status: 'resolved', created_at: ago(180), admin_reply: '현장 확인 후 업데이트했습니다. 측정해 주신 28/6/62 주기로 보정했어요.', admin_replied_at: ago(150), admin_replied_by: 'demo-u-admin' },
       { ticket_no: tno(300, 'G6HC'), ticket_type: '신호 위치·누락', description: '사당역 4번 출구 앞 신호등 위치가 20m 정도 어긋나요.', signal_id: 'sg-11590-3c0f2a', region: '서울특별시 동작구', status: 'resolved', created_at: ago(300) },
       { ticket_no: tno(360, 'H5ZJ'), ticket_type: '기능 건의', description: '지도에서 즐겨찾기한 신호만 모아 보는 화면이 있으면 좋겠어요.', signal_id: '', region: '충청남도 천안시', status: 'open', created_at: ago(360) },
       { ticket_no: tno(1560, 'J7VB'), ticket_type: '신호 위치·누락', description: '<img src=x onerror="window.__xssTicket=1"> 위치가 잘못 표시돼요', signal_id: 'cw-11590-0a9b7c', region: '서울특별시 동작구', status: 'resolved', created_at: ago(1560) }
@@ -914,7 +940,7 @@
     if (table === 'support_tickets') {
       if (ev === 'INSERT') ingestTicket(row, 'realtime');
       else if (ev === 'UPDATE') mergeTicket(row, 'realtime');
-      else if (ev === 'DELETE' && old.ticket_no) { State.tickets = State.tickets.filter(function (t) { return t.ticket_no !== old.ticket_no; }); renderAll(); }
+      else if (ev === 'DELETE' && old.ticket_no) removeTicketRealtime(old.ticket_no);
     } else if (table === 'signal_comments') {
       if (ev === 'INSERT') ingestComment(row, 'realtime');
       else if (ev === 'UPDATE') mergeComment(row, 'realtime');
@@ -959,7 +985,24 @@
     if (idx < 0) { ingestTicket(raw, 'realtime'); return; }
     var prev = State.tickets[idx];
     State.tickets[idx] = t;
+    var selfId = (State.user && State.user.id) ? String(State.user.id) : '';
+    /* 다른 관리자가 답장을 달았으면 편집 중인 초안을 닫고 새 답장을 보여 줍니다. */
+    var r = State.ticketReply[t.ticket_no];
+    var replyChanged = String(prev.admin_reply || '') !== String(t.admin_reply || '');
+    var fromOtherAdmin = replyChanged && !!t.admin_reply && String(t.admin_replied_by || '') !== selfId;
+    if (r && fromOtherAdmin && !r.busy) { r.editing = false; r.error = ''; r.text = ''; }
     if (prev.status !== t.status) toast('문의 상태 변경 · ' + t.ticket_no + ' → ' + (STATUS_LABEL[t.status] || t.status), 'info');
+    else if (fromOtherAdmin) toast('운영팀이 문의에 답장했어요 · ' + t.ticket_no, 'info');
+    else if (prev.description !== t.description || prev.ticket_type !== t.ticket_type) toast('사용자가 문의를 수정했어요 · ' + t.ticket_no, 'info');
+    renderAll();
+  }
+  function removeTicketRealtime(ticketNo) {
+    var before = State.tickets.length;
+    State.tickets = State.tickets.filter(function (t) { return t.ticket_no !== ticketNo; });
+    delete State.newTickets[ticketNo];
+    delete State.ticketReply[ticketNo];
+    if (State.replyFocusNo === ticketNo) State.replyFocusNo = null;
+    if (before !== State.tickets.length) toast('사용자가 문의를 삭제했어요 · ' + ticketNo, 'info');
     renderAll();
   }
   function ingestComment(raw) {
@@ -1191,6 +1234,43 @@
       }, [el('span', { text: it.label }), el('span', { class: 'cnum', text: fmtNum(it.count) })]));
     });
   }
+  function ticketHasReply(t) { return !!(t && t.admin_reply && String(t.admin_reply).trim()); }
+  function ticketMatchesStatus(t, f) {
+    if (f === 'all') return true;
+    if (f === 'unanswered') return !ticketHasReply(t);
+    return t.status === f;
+  }
+  function replyUi(ticketNo) {
+    var k = String(ticketNo || '');
+    if (!State.ticketReply[k]) State.ticketReply[k] = { editing: false, text: '', busy: false, error: '' };
+    return State.ticketReply[k];
+  }
+  function renderTicketStatusChips(typeScoped) {
+    var box = $('ticketStatusChips');
+    if (box) {
+      box.textContent = '';
+      TICKET_STATUS_FILTERS.forEach(function (f) {
+        var n = typeScoped.filter(function (t) { return ticketMatchesStatus(t, f.value); }).length;
+        var b = el('button', {
+          class: 'chip tstat-chip tstat-' + f.value + (f.value === 'unanswered' ? ' tstat-unanswered' : '') + (State.filterStatus === f.value ? ' on' : ''),
+          type: 'button', dataset: { status: f.value },
+          attrs: { 'aria-pressed': State.filterStatus === f.value ? 'true' : 'false' }
+        }, [
+          el('span', { text: f.label }),
+          el('span', { class: 'cnum' + (f.value === 'unanswered' ? ' unread-num' : ''), text: fmtNum(n) })
+        ]);
+        b.addEventListener('click', function () { State.filterStatus = f.value; renderTickets(); });
+        box.appendChild(b);
+      });
+    }
+    var un = typeScoped.filter(function (t) { return !ticketHasReply(t); }).length;
+    var badge = $('ticketUnansweredBadge');
+    if (badge) {
+      badge.textContent = '미답변 ' + fmtNum(un) + '건';
+      badge.hidden = false;
+      badge.classList.toggle('zero', un === 0);
+    }
+  }
   function renderTickets() {
     var all = State.tickets;
     var typeItems = [{ value: 'all', label: '전체', count: all.length }];
@@ -1200,18 +1280,36 @@
     buildChipRow($('ticketChips'), typeItems, State.filterType, function (v) {
       State.filterType = v; renderTickets();
     });
+    var typeScoped = all.filter(function (t) { return State.filterType === 'all' || t.ticket_type === State.filterType; });
+    renderTicketStatusChips(typeScoped);
     var list = $('ticketList'); list.textContent = '';
     if (State.loading && State.mode === 'live' && !all.length) {
       list.appendChild(el('div', { class: 'empty', text: '문의를 불러오는 중이에요…' }));
       return;
     }
-    var items = all.filter(function (t) { return State.filterType === 'all' || t.ticket_type === State.filterType; });
+    var items = typeScoped.filter(function (t) { return ticketMatchesStatus(t, State.filterStatus); });
     items = items.slice().sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
     if (!items.length) {
-      list.appendChild(el('div', { class: 'empty', text: State.filterType === 'all' ? '아직 접수된 문의·제보가 없어요.' : '이 유형의 문의가 없어요. 다른 유형을 눌러 보세요.' }));
+      var msg;
+      if (!all.length) msg = '아직 접수된 문의·제보가 없어요.';
+      else if (State.filterStatus === 'all' && State.filterType !== 'all') msg = '이 유형의 문의가 없어요. 다른 유형을 눌러 보세요.';
+      else msg = '조건에 맞는 문의가 없어요. 필터를 바꿔 보세요.';
+      list.appendChild(el('div', { class: 'empty', text: msg }));
       return;
     }
     items.forEach(function (t) { list.appendChild(buildTicketCard(t)); });
+    restoreReplyFocus();
+  }
+  function restoreReplyFocus() {
+    if (!State.replyFocusNo) return;
+    var list = $('ticketList'); if (!list) return;
+    var tas = list.querySelectorAll('textarea.tr-input');
+    for (var i = 0; i < tas.length; i++) {
+      if (String(tas[i].dataset.replyInput) === String(State.replyFocusNo)) {
+        try { tas[i].focus(); var v = tas[i].value; tas[i].setSelectionRange(v.length, v.length); } catch (e) {}
+        break;
+      }
+    }
   }
   function metaSpan(iconHtml, text) {
     var s = el('span', { class: 'meta-item' });
@@ -1228,11 +1326,16 @@
     }, STATUS_ORDER.map(function (st) { return el('option', { value: st, text: STATUS_LABEL[st] }); }));
     sel.value = t.status;
     var top = el('div', { class: 'tc-top' }, [
+      sel,
       el('span', { class: 'type-pill ' + (TYPE_CLASS[t.ticket_type] || 'type-loc'), text: t.ticket_type || '기타' }),
-      el('span', { class: 'ticket-no', text: t.ticket_no }),
+      el('button', {
+        class: 'ticket-no copy-no', type: 'button', dataset: { copyNo: t.ticket_no },
+        attrs: { title: '접수번호 복사 · ' + t.ticket_no, 'aria-label': t.ticket_no + ' 접수번호 복사' },
+        on: { click: function () { copyText(t.ticket_no, '접수번호가 복사됐어요 · ' + t.ticket_no); } }
+      }, [el('span', { text: t.ticket_no }), el('span', { class: 'copy-ico', html: IC.copy })]),
       isNew ? el('span', { class: 'new-pill', text: '신규' }) : null,
       el('span', { class: 'tc-spacer' }),
-      sel
+      el('span', { class: 'tc-time', text: fmtRel(t.created_at), attrs: { title: fmtAbs(t.created_at) } })
     ]);
     var meta = [];
     meta.push(metaSpan(IC.pin, t.region || '지역 미지정'));
@@ -1248,10 +1351,155 @@
         on: { click: function () { jumpToSignal(sig.id, t.ticket_no); } }
       }, [el('span', { html: IC.map }), el('span', { text: '지도에서 보기' })]));
     }
-    meta.push(el('span', { class: 'tc-time', text: fmtRel(t.created_at), attrs: { title: fmtAbs(t.created_at) } }));
-    return el('article', { class: 'ticket-card' + (isNew ? ' is-new' : ''), dataset: { ticket: t.ticket_no } }, [
-      top, el('p', { class: 'tc-desc', text: t.description }), el('div', { class: 'tc-meta' }, meta)
+    return el('article', {
+      class: 'ticket-card' + (isNew ? ' is-new' : '') + (ticketHasReply(t) ? ' is-replied' : ' is-unanswered'),
+      dataset: { ticket: t.ticket_no }
+    }, [
+      top,
+      el('p', { class: 'tc-desc', text: t.description }),
+      el('div', { class: 'tc-meta' }, meta),
+      buildTicketReplyBox(t)
     ]);
+  }
+  function buildTicketReplyBox(t) {
+    var r = replyUi(t.ticket_no);
+    var has = ticketHasReply(t);
+    if (has && !r.editing) {
+      return el('div', { class: 'tr-box has-reply', dataset: { reply: t.ticket_no, replyState: 'replied' } }, [
+        el('div', { class: 'tr-head' }, [
+          el('span', { class: 'tr-badge' }, [el('span', { class: 'tr-dot', attrs: { 'aria-hidden': 'true' } }), el('span', { text: '운영팀 답장' })]),
+          t.admin_replied_at ? el('span', { class: 'tr-time', text: fmtRel(t.admin_replied_at), attrs: { title: fmtAbs(t.admin_replied_at) } }) : null,
+          el('span', { class: 'tc-spacer' }),
+          el('button', {
+            class: 'tr-edit-btn', type: 'button', dataset: { replyEdit: t.ticket_no },
+            attrs: { 'aria-label': t.ticket_no + ' 답장 수정' },
+            on: { click: function () { startReplyEdit(t.ticket_no); } }
+          }, [el('span', { text: '답장 수정' })])
+        ]),
+        el('p', { class: 'tr-text', text: t.admin_reply })
+      ]);
+    }
+    var len = String(r.text || '').length;
+    var ta = el('textarea', {
+      class: 'tr-input', rows: 3, maxlength: REPLY_MAX,
+      dataset: { replyInput: t.ticket_no },
+      attrs: { 'aria-label': t.ticket_no + ' 운영팀 답장 입력', placeholder: '운영팀 답장을 입력하세요 (1~500자)' }
+    });
+    ta.value = r.text || '';
+    var count = el('span', { class: 'tr-count' + (len >= 450 && len <= REPLY_MAX ? ' near' : '') + (len > REPLY_MAX ? ' over' : ''), text: len + ' / ' + REPLY_MAX });
+    function syncCount() {
+      var n = ta.value.length;
+      count.textContent = n + ' / ' + REPLY_MAX;
+      count.classList.toggle('near', n >= 450 && n <= REPLY_MAX);
+      count.classList.toggle('over', n > REPLY_MAX);
+    }
+    ta.addEventListener('input', function () { r.text = ta.value; r.error = ''; syncCount(); });
+    ta.addEventListener('focus', function () { State.replyFocusNo = t.ticket_no; });
+    ta.addEventListener('blur', function () {
+      setTimeout(function () {
+        var ae = document.activeElement;
+        if (!ae || !ae.classList || !ae.classList.contains('tr-input')) State.replyFocusNo = null;
+      }, 0);
+    });
+    var tpls = el('div', { class: 'tr-tpls', attrs: { role: 'group', 'aria-label': '빠른 답변 템플릿' } },
+      REPLY_TEMPLATES.map(function (tpl) {
+        return el('button', {
+          class: 'chip tr-tpl', type: 'button', dataset: { replyTpl: tpl },
+          on: { click: function () { r.text = tpl; ta.value = tpl; r.error = ''; syncCount(); try { ta.focus(); ta.setSelectionRange(tpl.length, tpl.length); } catch (e) {} } }
+        }, [el('span', { text: tpl })]);
+      }));
+    var acts = el('div', { class: 'tr-actions' }, [
+      el('button', {
+        class: 'tr-send primary', type: 'button', dataset: { replySend: t.ticket_no }, disabled: r.busy,
+        on: { click: function () { sendTicketReply(t.ticket_no, false); } }
+      }, [el('span', { text: r.busy ? '보내는 중…' : '답장 보내기' })]),
+      el('button', {
+        class: 'tr-send resolve', type: 'button', dataset: { replyResolve: t.ticket_no }, disabled: r.busy,
+        on: { click: function () { sendTicketReply(t.ticket_no, true); } }
+      }, [el('span', { text: r.busy ? '보내는 중…' : '답장 + 완료 처리' })]),
+      has ? el('button', {
+        class: 'tr-cancel', type: 'button', dataset: { replyCancel: t.ticket_no }, disabled: r.busy,
+        on: { click: function () { cancelReplyEdit(t.ticket_no); } }
+      }, [el('span', { text: '취소' })]) : null
+    ]);
+    return el('div', { class: 'tr-box is-editing', dataset: { reply: t.ticket_no, replyState: has ? 'editing' : 'empty' } }, [
+      el('div', { class: 'tr-head' }, [
+        el('span', { class: 'tr-badge editing' }, [el('span', { class: 'tr-dot', attrs: { 'aria-hidden': 'true' } }), el('span', { text: has ? '운영팀 답장 수정' : '운영팀 답장' })]),
+        el('span', { class: 'tc-spacer' }),
+        count
+      ]),
+      ta,
+      tpls,
+      acts,
+      r.error ? el('p', { class: 'tr-err', text: r.error, attrs: { role: 'alert' } }) : null
+    ]);
+  }
+  function startReplyEdit(ticketNo) {
+    var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+    if (!t) return;
+    var r = replyUi(ticketNo);
+    r.editing = true; r.error = ''; r.busy = false; r.text = t.admin_reply || '';
+    State.replyFocusNo = ticketNo;
+    renderAll();
+  }
+  function cancelReplyEdit(ticketNo) {
+    var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+    var r = replyUi(ticketNo);
+    r.editing = false; r.error = ''; r.busy = false; r.text = t ? (t.admin_reply || '') : '';
+    State.replyFocusNo = null;
+    renderAll();
+  }
+  function isReplySqlMissingError(err) {
+    if (!err) return false;
+    var code = String(err.code || '');
+    var msg = String(err.message || err.details || '');
+    if (code === '42703' || code === 'PGRST204' || code === '42501') return true;
+    return /admin_reply|admin_replied_at|admin_replied_by|column .*does not exist|could not find the .* column|permission denied/i.test(msg);
+  }
+  function replyErrorText(err) {
+    if (isReplySqlMissingError(err)) return REPLY_SQL_MSG;
+    return '답장을 보내지 못했어요 · ' + ((err && err.message) || '권한 또는 네트워크 오류');
+  }
+  async function sendTicketReply(ticketNo, alsoResolve) {
+    var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+    if (!t) return;
+    var r = replyUi(ticketNo);
+    if (r.busy) return;
+    var text = String(r.text || '').trim();
+    if (!text) { r.error = '답장 내용을 입력해 주세요.'; renderAll(); return; }
+    if (text.length > REPLY_MAX) { r.error = '답장은 ' + REPLY_MAX + '자까지 쓸 수 있어요.'; renderAll(); return; }
+    r.busy = true; r.error = '';
+    renderAll();
+    if (State.mode === 'demo') {
+      t.admin_reply = text; t.admin_replied_at = new Date().toISOString(); t.admin_replied_by = 'demo-admin';
+      if (alsoResolve) t.status = 'resolved';
+      r.busy = false; r.editing = false; r.text = '';
+      State.replyFocusNo = null;
+      toast(alsoResolve ? '답장을 보내고 [완료]로 바꿨어요 · 데모(서버 미전송)' : '답장을 보냈어요 · 데모(서버 미전송)', 'ok');
+      renderAll();
+      return;
+    }
+    var now = new Date().toISOString();
+    var patch = { admin_reply: text, admin_replied_at: now, admin_replied_by: (State.user && State.user.id) ? State.user.id : null };
+    if (alsoResolve) patch.status = 'resolved';
+    var res;
+    try { res = await State.sb.from('support_tickets').update(patch).eq('ticket_no', ticketNo).select('*').maybeSingle(); }
+    catch (e) { res = { error: e }; }
+    if (!res || res.error || !res.data) {
+      if (res && res.error && isExpiredError(res.error)) { r.busy = false; handleSessionExpired(); return; }
+      r.busy = false;
+      r.error = (res && res.error) ? replyErrorText(res.error) : '답장을 저장하지 못했어요 · 권한을 확인해 주세요.';
+      toast(r.error, 'err');
+      renderAll();
+      return;
+    }
+    var nt = normalizeTicket(res.data);
+    var idx = State.tickets.findIndex(function (x) { return x.ticket_no === ticketNo; });
+    if (idx >= 0) State.tickets[idx] = nt;
+    r.busy = false; r.editing = false; r.text = ''; r.error = '';
+    State.replyFocusNo = null;
+    toast(alsoResolve ? '답장을 보내고 상태를 [완료]로 바꿨어요' : '답장을 보냈어요 · 사용자가 「내 문의」에서 확인할 수 있어요', 'ok');
+    renderAll();
   }
   async function onTicketStatusChange(ticketNo, next, selectEl) {
     var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
@@ -2698,8 +2946,142 @@
     while (box.children.length > 40) { aiMiniMapCleanupNode(box.firstChild); box.removeChild(box.firstChild); }
     box.scrollTop = box.scrollHeight;
   }
+  /* ── AI 답변 후처리: 상황에 맞는 "확인 후 실행" 액션 버튼 자동 제안 ──
+     · 답변 글·질문에서 맥락(API 상태 · KR- 문의 · 댓글 검토 대기 · 답장/초안)을 읽어
+       실제 존재하는 탭 · 기존 관리자 함수에만 연결합니다.
+     · 쓰기 액션은 confirm:true 로 표시하고, 클릭 시 확인 모달을 거쳐야만 실행됩니다. */
+  function isSolveRequest(q) {
+    return /(해결해|해결\s*좀|직접\s*(?:해|처리|실행|고쳐|바꿔|보내)|(?:너가|네가|알아서)\s*(?:해|처리|고쳐|바꿔|해결|보내)|(?:처리|복구|변경|전송|보내|바꿔)\s*해?\s*줘|해\s*버려)/.test(String(q || ''));
+  }
+  function isAIRefusalAnswer(txt) {
+    return /(읽기\s*전용|조언만\s*(?:할|드릴)|직접\s*(?:실행|복구|수정|변경|처리)?\s*할\s*수\s*없|직접\s*(?:못|할\s*수\s*없)|실행할\s*수\s*없|변경할\s*수\s*없|수정할\s*수\s*없|제가\s*(?:직접\s*)?(?:할|처리할)\s*수\s*없)/.test(String(txt || ''));
+  }
+  function aiTicketStatusActions(t) {
+    var arr = [];
+    if (!t) return arr;
+    if (t.status === 'open') {
+      arr.push({ label: '처리 중으로 변경', act: 'ticketStatus:' + t.ticket_no + ':in_review', confirm: true, kind: 'exec', title: t.ticket_no + ' 상태를 [처리 중]으로 바꿔요 · 누르면 확인 모달이 뜨고 [확인 후 실행]을 눌러야 반영돼요' });
+    }
+    if (t.status !== 'resolved' && t.status !== 'closed') {
+      arr.push({ label: '완료 처리', act: 'ticketStatus:' + t.ticket_no + ':resolved', confirm: true, kind: 'exec', title: t.ticket_no + ' 상태를 [완료]로 바꿔요 · 누르면 확인 모달이 뜨고 [확인 후 실행]을 눌러야 반영돼요' });
+    }
+    return arr;
+  }
+  function aiCommentModActions(c) {
+    var arr = [];
+    if (!c) return arr;
+    if (c.moderation_status === 'hidden_pending_review') {
+      arr.push({ label: '공개 복구', act: 'commentMod:' + c.comment_id + ':restore', confirm: true, kind: 'exec', title: '댓글 #' + c.comment_id + ' 공개 복구 · 확인 후 실행' });
+      arr.push({ label: '숨김 유지', act: 'commentMod:' + c.comment_id + ':remove', confirm: true, kind: 'exec', title: '댓글 #' + c.comment_id + ' 숨김 유지 · 확인 후 실행' });
+    } else if (c.moderation_status === 'visible') {
+      arr.push({ label: '숨김 처리', act: 'commentMod:' + c.comment_id + ':hide', confirm: true, kind: 'exec', title: '댓글 #' + c.comment_id + ' 검토 대기로 숨김 · 확인 후 실행' });
+    } else if (c.moderation_status === 'removed') {
+      arr.push({ label: '공개 복구', act: 'commentMod:' + c.comment_id + ':restore', confirm: true, kind: 'exec', title: '댓글 #' + c.comment_id + ' 공개 복구 · 확인 후 실행' });
+    }
+    return arr;
+  }
+  function findAITicketMention(src) {
+    var ids = String(src || '').match(/KR-\d{8}-[A-Z0-9]{3,6}/g) || [];
+    for (var i = 0; i < ids.length; i++) {
+      var t = State.tickets.find(function (x) { return x.ticket_no === ids[i]; });
+      if (t) return t;
+    }
+    return null;
+  }
+  function findAICommentMention(src) {
+    var m = String(src || '').match(/(?:댓글\s*#?|comment[_\s]?(?:id)?\s*[:=#]?\s*|#)(\d{2,})/);
+    if (!m) return null;
+    return State.comments.find(function (c) { return String(c.comment_id) === m[1]; }) || null;
+  }
+  function suggestAIActions(text, question, solve) {
+    if (isTrustRuleQuestion(question)) return TRUST_RULE_ACTIONS.slice();
+    var src = String(text || '') + '\n' + String(question || '');
+    var out = [], seen = {};
+    function add(a) {
+      if (!a || !a.act) return;
+      if (seen[a.act] || seen['L:' + a.label]) return;
+      seen[a.act] = 1; seen['L:' + a.label] = 1; out.push(a);
+    }
+    var pending = pendingTicketsSorted();
+    var pendComments = State.comments.filter(function (c) { return c.moderation_status === 'hidden_pending_review'; });
+    var mentionTicket = findAITicketMention(src);
+    var mentionComment = findAICommentMention(src);
+    if (solve) {
+      /* "너가 해결해봐" — 지금 상태에서 바로 실행할 수 있는 쓰기 버튼을 우선 제안 */
+      var sc = mentionComment || pendComments[0] || null;
+      if (sc) aiCommentModActions(sc).forEach(add);
+      var st = mentionTicket || pending[0] || null;
+      if (st) {
+        var stActs = aiTicketStatusActions(st);
+        if (stActs.length) add(stActs[0]);
+        add({ label: '문의·제보 탭 열기', act: 'goto:tickets', kind: 'go' });
+      }
+      if (out.length < AI_ACTIONS_MAX) add({ label: 'API 상태 다시 체크', act: 'apiRecheck', kind: 'run' });
+      if (out.length < AI_ACTIONS_MAX && sc) add({ label: '댓글·신고 탭 열기', act: 'goto:comments', kind: 'go' });
+      if (!out.length) { add({ label: '문의·제보 탭 열기', act: 'goto:tickets', kind: 'go' }); add({ label: 'API 상태 다시 체크', act: 'apiRecheck', kind: 'run' }); }
+      return out.slice(0, AI_ACTIONS_MAX);
+    }
+    var apiCue = /(API|api|Worker|워커|헬스|health|연동\s*(?:지연|오류|상태|문제)|실시간\s*공공|HTTP\s*[45]\d\d|503|502|타임아웃|timeout)/.test(src);
+    var commentCue = /(댓글|신고|검토\s*대기|숨김|공개\s*복구|악용|스팸)/.test(src) || !!mentionComment;
+    var ticketCue = /(문의|제보|티켓|접수|미처리|KR-\d)/.test(src) || !!mentionTicket;
+    var replyCue = /(답장|답변|초안|회신)/.test(src);
+    if (replyCue) {
+      var draftNo = AI.lastDraftTicket || '';
+      var dt = (draftNo && State.tickets.find(function (x) { return x.ticket_no === draftNo; })) || mentionTicket || pending[0] || null;
+      if (dt) add({ label: '답장 초안 그대로 보내기', act: 'sendDraft:' + dt.ticket_no, confirm: true, kind: 'exec', title: dt.ticket_no + ' 문의에 운영팀 답장 저장 · 확인 후 실행' });
+    }
+    if (apiCue) {
+      add({ label: 'API 상태 다시 체크', act: 'apiRecheck', kind: 'run' });
+      add({ label: '통계·잠금 탭 열기', act: 'goto:stats', kind: 'go' });
+    }
+    if (commentCue) {
+      add({ label: '댓글·신고 탭 열기', act: 'goto:comments', kind: 'go' });
+      var tc = mentionComment || pendComments[0] || null;
+      if (tc) aiCommentModActions(tc).forEach(add);
+    }
+    if (ticketCue) {
+      add({ label: '문의·제보 탭 열기', act: 'goto:tickets', kind: 'go' });
+      if (mentionTicket) aiTicketStatusActions(mentionTicket).forEach(add);
+    }
+    return out.slice(0, 8);
+  }
+  function aiAnswerTextOf(spec) {
+    var parts = [];
+    if (spec.lead) parts.push(String(spec.lead));
+    if (spec.draft) parts.push(String(spec.draft));
+    (spec.lines || []).forEach(function (l) { if (l && l.text) parts.push(String(l.text)); });
+    (spec.locations || []).forEach(function (x) { if (x) parts.push(String(x.id || '') + ' ' + String(x.location || '')); });
+    return parts.join('\n');
+  }
+  function applyAIActionPostProcess(spec) {
+    var q = spec.question != null ? String(spec.question) : String(AI.lastQuestion || '');
+    if (isTrustRuleQuestion(q)) {
+      /* 회원 신뢰 등급·승인 같은 없는 기능 질문 — 환각 안내를 버리고 정직한 안내 + 실제 탭 버튼만 붙인다. */
+      spec.lead = TRUST_RULE_LEAD;
+      spec.lines = [];
+      spec.draft = '';
+      spec.actions = TRUST_RULE_ACTIONS.slice();
+      return spec;
+    }
+    if (spec.draftTicket) AI.lastDraftTicket = String(spec.draftTicket);
+    var text = aiAnswerTextOf(spec);
+    var solve = isSolveRequest(q);
+    var refusal = isAIRefusalAnswer(spec.lead || '');
+    var auto = suggestAIActions(text, q, solve || refusal);
+    var cur = Array.isArray(spec.actions) ? spec.actions.slice() : [];
+    for (var i = 0; i < auto.length && cur.length < AI_ACTIONS_MAX; i++) {
+      var a = auto[i];
+      if (!cur.some(function (x) { return x && (x.act === a.act || x.label === a.label); })) cur.push(a);
+    }
+    if (cur.length) spec.actions = cur.slice(0, AI_ACTIONS_MAX);
+    if ((solve || refusal) && auto.length && spec.lead && String(spec.lead).indexOf(AI_EXEC_NOTE) < 0) {
+      spec.lead = String(spec.lead).replace(/\s+$/, '') + '\n\n' + AI_EXEC_NOTE;
+    }
+    return spec;
+  }
   function pushAIBot(spec) {
     spec = spec || {};
+    if (!spec.skipAutoActions) applyAIActionPostProcess(spec);
     var bubble = el('div', { class: 'ai-bubble' + (spec.badge === null ? '' : ' has-badge') });
     var locInsts = [];
     /* 답변 배지: Workers AI(진짜 AI) vs 오프라인 규칙 폴백(로컬 규칙) vs 연결 대기 안내 */
@@ -2735,7 +3117,12 @@
     if (spec.actions && spec.actions.length) {
       var acts = el('div', { class: 'ai-actions' });
       spec.actions.forEach(function (a) {
-        acts.appendChild(el('button', { class: 'ai-act' + (a.gray ? ' gray' : ''), type: 'button', text: a.label, on: { click: function () { runAIAction(a.act); } } }));
+        var cls = 'ai-act' + (a.gray ? ' gray' : '') + (a.kind === 'exec' ? ' exec' : a.kind === 'run' ? ' run' : a.kind === 'go' ? ' go' : '');
+        acts.appendChild(el('button', {
+          class: cls, type: 'button', text: a.label,
+          attrs: a.title ? { title: a.title } : (a.confirm ? { title: '확인 모달에서 [확인 후 실행]을 눌러야 반영돼요' } : null),
+          on: { click: function () { runAIAction(a.act); } }
+        }));
       });
       bubble.appendChild(acts);
     }
@@ -2782,6 +3169,26 @@
   /* 관리자 콘솔 실제 탭(화면에 보이는 이름) — AI 가 없는 탭(예: 「신호 검색」)을 지어내지 않도록 컨텍스트에 싣는다. */
   var AI_TAB_LABELS = ['문의·제보', '댓글·신고', '최근 보정', '지도·신호', '통계·잠금', '회원', '운영진', '주요 지역'];
   var AI_TABS_NOTE = '관리자 콘솔의 실제 탭은 availableTabs 8개뿐입니다. availableTabs 에 없는 탭 이름(예: 신호 검색)을 절대 지어내지 마세요. 신호 유형(보행/차량)·출처·좌표는 signalLookup 필드로 답하세요.';
+  /* 탭별 실제 가능/불가능 기능 목록 — Worker AI 컨텍스트에 그대로 들어가 없는 기능(회원 신뢰 등급설정 등) 환각을 막는다. */
+  var AI_TAB_CAPABILITIES = {
+    '문의·제보': '문의 목록 · 유형/상태 필터 · 운영팀 답장 작성/수정 · 답장+완료 처리 · 상태 변경(접수/처리 중/완료/종료) · 신호 위치 보기',
+    '댓글·신고': '검토 대기 댓글 목록 · 신고 사유 확인 · 공개 복구 · 숨김 유지 · 검토 대기로 숨김',
+    '최근 보정': '보정 내역 확인 · 이상값 점검(범위 밖 경고) · 신뢰도(확인 수) 표시 · 보정 삭제(원본 기본값 복원 · 감사 로그)',
+    '지도·신호': '신호등 추가/수정/소프트 삭제/복구 · 되돌리기 · 변경 이력(감사 로그) · 공유 보정 삭제',
+    '통계·잠금': '시도별 커버리지 · 잠금 접두사/ID 현황 (읽기 전용)',
+    '회원': '가입 회원 목록 · 이메일 · 닉네임 · 가입일 · 최근 접속 · 활동 건수 · 활동 내역(수정/댓글/문의) 열람 전용 (최고관리자 전용). 회원 신뢰 등급 · 승인 · 권한 변경 · 수정 이력 설정 같은 편집 UI 없음',
+    '운영진': '부관리자 이메일 초대 · 대기 초대 삭제 · 부관리자 해제 (최고관리자 전용)',
+    '주요 지역': '상단 지역 칩 · 전국 현황 주요 지역 순서 편집/저장'
+  };
+  var AI_CAPS_NOTE = 'tabCapabilities 는 관리자 콘솔의 실제 기능 전부입니다. 여기에 없는 기능(예: 회원 신뢰 등급/신뢰도 변경, 회원 승인, 회원 수정 이력 설정, 신호 검색 탭)은 존재하지 않으므로 절대 안내하거나 지어내지 마세요. 회원 신뢰 등급/승인/수정 권한 요청에는 "현재 콘솔에는 별도의 회원 신뢰 등급 설정 기능이 아직 없어요"라고 정직히 답하고, 실제 가능한 것(회원 탭 활동 내역 열람 · 최근 보정 탭 보정 확인/이상값 점검/보정 삭제)과 사용 가능한 버튼만 안내하세요.';
+  var TRUST_RULE_LEAD = '현재 콘솔에는 별도의 \'회원 신뢰 등급\' 설정 기능이 아직 없어요.\n회원 탭은 가입 회원 목록·이메일·닉네임·가입일·활동 내역(수정·댓글·문의) 열람 전용이고, 신뢰 등급이나 권한을 바꾸는 UI는 없어요.\n보정 값 확인·이상값 점검·보정 삭제는 「최근 보정」 탭에서 할 수 있어요.';
+  var TRUST_RULE_ACTIONS = [
+    { label: '회원 탭 열기', act: 'goto:users', kind: 'go', title: '회원 탭 — 가입 회원 목록·활동 내역 열람' },
+    { label: '보정·이력 탭 열기', act: 'goto:edits', kind: 'go', title: '최근 보정 탭 — 보정 내역 확인·이상값 점검·보정 삭제' }
+  ];
+  function isTrustRuleQuestion(q) {
+    return /(신뢰\s*(?:가능|등급|도)|회원.{0,12}(?:신뢰|등급|승인)|수정\s*사항.{0,12}(?:신뢰|등급|승인)|등급\s*(?:을|를)?\s*(?:바꿔|변경|올려|설정)|(?:회원|수정).{0,10}승인)/.test(String(q || ''));
+  }
   var SIGNAL_LOOKUP_NOTE = '질문(또는 직전 대화의 「이 신호」·「그거」)에 나온 신호 ID를 초록불 지도 공개 데이터에서 조회한 결과입니다. signalLookup[i]의 found=true 항목은 id·kind·source·signalTypeLabel·hasPedSignal·pedSignalLabel·hasVehicleSignal·isVehicleOnly·vehicleSignalCount·pedestrianSignalCount·features·officialTime·greenSec·redSec·coordNote·location·shareUrl·baseDate 를 그대로 근거로 답하세요. 「보행자 신호등이야, 아님 자동차 신호등이야?」 질문은 signalTypeLabel·hasPedSignal·isVehicleOnly 로 바로 답하세요(isVehicleOnly=true 면 차량 신호등 전용, hasPedSignal=true·pedSignalLabel=있음 이면 보행신호등이 포함된 지점). 출처·좌표 오차 질문은 source·coordNote 로 답하세요(표준데이터는 지번 주소 기준이라 건물 쪽으로 오차 가능, OSM·T-GIS 는 실제 도로·신호등 노드 좌표). found=false 이면 그 사유만 솔직히 말하고 위치·유형을 추측하지 마세요. availableTabs 에 없는 탭(특히 「신호 검색」)이나 없는 버튼을 안내하지 말고, 신호 유형·출처·좌표는 이미 signalLookup 에 있으니 「다른 탭에서 확인하세요」라고 안내하지 마세요.';
   /* 신호 행 디코더가 쓰는 출처·좌표 정확도 문구 (초록불 지도 앱 parseShard·전국 데이터 빌드 기준) */
   var SIGNAL_SRC = {
@@ -3138,6 +3545,8 @@
       mode: State.mode, role: State.role || '',
       availableTabs: AI_TAB_LABELS.slice(),
       tabsNote: AI_TABS_NOTE,
+      tabCapabilities: AI_TAB_CAPABILITIES,
+      capabilitiesNote: AI_CAPS_NOTE,
       summary: s,
       totals: { tickets: State.tickets.length, comments: State.comments.length, edits: State.edits.length, activeEdits: activeEdits().length, signals: activeSignals().length, deletedSignals: deletedSignals().length },
       api: aiApiSummary(),
@@ -3215,6 +3624,7 @@
   async function sendAIQuestion(q) {
     if (AI.pending) { toast('AI가 앞선 질문에 답하는 중이에요 · 잠시만요', 'info'); return; }
     AI.pending = true;
+    AI.lastQuestion = String(q || '');
     pushAIPending();
     /* 질문에 신호 ID가 있을 때만 공개 샤드를 온디맨드로 받아 위치를 컨텍스트에 싣는다. */
     var lookups = [];
@@ -3224,8 +3634,13 @@
     AI.pending = false;
     if (res.ok) {
       AI.lastMode = 'ai';
-      rememberAIHistory(q, res.answer);
-      pushAIBot({ lead: res.answer, badge: AI_BADGE, badgeKind: 'lg-ai', locations: aiFoundLocations(lookups) });
+      var finalAnswer = res.answer;
+      if (isTrustRuleQuestion(q)) finalAnswer = TRUST_RULE_LEAD;
+      else if ((isSolveRequest(q) || isAIRefusalAnswer(res.answer)) && finalAnswer.indexOf(AI_EXEC_NOTE) < 0) {
+        finalAnswer = String(finalAnswer).replace(/\s+$/, '') + '\n\n' + AI_EXEC_NOTE;
+      }
+      rememberAIHistory(q, finalAnswer);
+      pushAIBot({ lead: finalAnswer, badge: AI_BADGE, badgeKind: 'lg-ai', locations: aiFoundLocations(lookups), question: String(q || '') });
       return;
     }
     AI.lastMode = 'fallback';
@@ -3314,8 +3729,57 @@
     return {
       lead: '「' + target.ticket_no + '」 ' + (target.ticket_type || '문의') + ' 답변 초안이에요 · ' + (target.region || '지역 미지정') + (target.signal_id ? ' · ' + target.signal_id : '') + doneNote,
       draft: draft,
+      draftTicket: target.ticket_no,
       actions: actions
     };
+  }
+  /* 회원 신뢰 등급·승인 같은 없는 기능 질문 — 정직한 안내 + 실제 탭 버튼만 */
+  function buildTrustRuleResponse() {
+    return { lead: TRUST_RULE_LEAD, skipAutoActions: true, actions: TRUST_RULE_ACTIONS.slice() };
+  }
+  function buildAPILocalResponse() {
+    var actions = [{ label: 'API 상태 다시 체크', act: 'apiRecheck', kind: 'run' }, { label: '통계·잠금 탭 열기', act: 'goto:stats', kind: 'go' }];
+    if (State.mode === 'live' && State.api.lastAt) {
+      var models = ['health', 'ulsan', 'seoul'].map(apiRowModel);
+      var lines = models.map(function (m) {
+        return {
+          dot: m.state === 'ok' ? 'green' : m.state === 'warn' ? 'amber' : m.state === 'err' ? 'red' : 'blue',
+          text: m.name + ' · ' + m.badge + ' · ' + m.http + (m.ms != null ? ' · ' + m.ms + 'ms' : '') + (m.sub ? ' — ' + m.sub : '')
+        };
+      });
+      return { lead: '지금 대시보드의 실시간 공공 API 상태예요. 최신 상태로 다시 확인하려면 [API 상태 다시 체크]를 눌러 주세요.', lines: lines, skipAutoActions: true, actions: actions };
+    }
+    return {
+      lead: '데모 미리보기에서는 실시간 공공 API 모니터를 조회하지 않아요. 로그인한 운영 콘솔에서 [API 상태 다시 체크]를 누르면 Worker 서버·울산 차량신호·서울 보행신호 상태를 바로 확인해 드려요.',
+      skipAutoActions: true, actions: actions
+    };
+  }
+  /* "너가 해결해봐" · "직접 해줘" 같은 요청 — 거절하지 않고 지금 처리할 수 있는 쓰기 버튼을
+     "확인 후 실행" 모달과 함께 제안한다. AI 가 스스로 바꾸지는 않는다. */
+  function buildSolveResponse() {
+    var lines = [];
+    var pendComments = State.comments.filter(function (c) { return c.moderation_status === 'hidden_pending_review'; });
+    if (pendComments.length) {
+      var c0 = pendComments[0];
+      lines.push({ dot: 'red', text: '검토 대기 댓글 ' + pendComments.length + '건 · 댓글 #' + c0.comment_id + ' (' + (c0.author_nick || '이웃') + ') · 신고 ' + c0.report_count + '회 — [공개 복구] 또는 [숨김 유지]로 결정할 수 있어요.' });
+    }
+    var pend = pendingTicketsSorted();
+    if (pend.length) {
+      var t0 = pend[0];
+      lines.push({ dot: 'amber', text: '미처리 문의 ' + pend.length + '건 · 가장 오래된 ' + t0.ticket_no + ' (' + (t0.ticket_type || '문의') + ') — [처리 중으로 변경] 또는 [완료 처리]로 바꿀 수 있어요.' });
+    }
+    var badApi = ['health', 'ulsan', 'seoul'].map(apiRowModel).filter(function (m) { return m.state === 'err' || m.state === 'warn'; });
+    if (badApi.length) {
+      lines.push({ dot: 'amber', text: '실시간 API 확인 필요 ' + badApi.length + '곳 · ' + badApi.map(function (m) { return m.name + ' ' + m.badge; }).join(' · ') + ' — [API 상태 다시 체크]로 다시 조회할 수 있어요.' });
+    }
+    var lead;
+    if (!lines.length) {
+      lead = '지금은 제가 바로 처리할 일이 없어 보여요. '
+        + '그래도 원하시면 아래 버튼으로 API 상태를 다시 확인하거나 문의·댓글을 정리할 수 있어요.';
+    } else {
+      lead = AI_EXEC_NOTE + '\n버튼을 누르면 어떤 작업인지 확인 모달이 뜨고, [확인 후 실행]을 눌러야 실제로 반영돼요.';
+    }
+    return { lead: lead, lines: lines };
   }
   function buildUndoResponse() {
     if (!State.undoStack.length) {
@@ -3420,6 +3884,7 @@
     if (State.mode === 'gate') return;
     var labelMap = { summary: '미처리 요약', anomaly: '이상값 점검', draft: '답변 초안', undo: '최근 변경 되돌리기 안내' };
     if (labelMap[act] && !opts.noUserEcho) addAIMessage('user', labelMap[act]);
+    AI.lastQuestion = '';
     if (act === 'summary') pushAIBot(buildSummaryResponse());
     else if (act === 'anomaly') pushAIBot(buildAnomalyResponse());
     else if (act === 'draft') pushAIBot(buildDraftResponse());
@@ -3630,7 +4095,11 @@
     return { card: card, inst: inst };
   }
   function answerAIFree(q, opts, lookups) {
+    AI.lastQuestion = String(q || '');
     if (lookups && lookups.length) { pushLocalBot(buildSignalLocationResponse(lookups, q), opts); return; }
+    if (isTrustRuleQuestion(q)) { pushLocalBot(buildTrustRuleResponse(), opts); return; }
+    if (isSolveRequest(q) && !/되돌|undo|이력/i.test(q)) { pushLocalBot(buildSolveResponse(), opts); return; }
+    if (/(API|api|Worker|워커|헬스|health|연동\s*(?:지연|오류|상태)|실시간\s*공공|모니터)/.test(q)) { pushLocalBot(buildAPILocalResponse(), opts); return; }
     if (/요약|브리핑|뭐부터|우선|할일|처리/.test(q)) { pushLocalBot(buildSummaryResponse(), opts); return; }
     if (/이상|점검|범위|비정상/.test(q)) { pushLocalBot(buildAnomalyResponse(), opts); return; }
     if (/답변|초안|회신|문의.*답/.test(q)) { pushLocalBot(buildDraftResponse(), opts); return; }
@@ -3665,6 +4134,132 @@
     }, opts);
   }
   function maybeCloseAINarrow() { if (window.innerWidth < 1220) closeAI(true); }
+  /* ── AI 실행 버튼 핸들러 — 모두 "버튼 클릭 → 확인 모달 → [확인 후 실행]"을 거쳐 기존 관리자 함수로 실행 ── */
+  function proposeAITicketStatus(ticketNo, next) {
+    if (State.mode === 'gate') return;
+    var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+    if (!t) { toast('대상 문의를 찾을 수 없어요 · ' + ticketNo, 'warn'); return; }
+    if (t.status === next) { toast('이미 [' + (STATUS_LABEL[next] || next) + '] 상태예요', 'info'); return; }
+    openConfirmModal({
+      kind: 'ai-ticket-status',
+      title: '문의 상태 변경 확인 (AI 제안)',
+      desc: '작업 도우미 AI가 「' + ticketNo + '」 문의 상태를 [' + (STATUS_LABEL[next] || next) + '](으)로 바꿀 것을 제안했어요. 아직 바뀌지 않았어요. [확인 후 실행]을 누르면 적용돼요.',
+      lines: [
+        { dot: 'amber', text: '대상 · ' + ticketNo + ' · ' + (t.ticket_type || '문의') + ' · ' + (t.region || '지역 미지정') },
+        { dot: 'blue', text: '변경 · 상태 [' + (STATUS_LABEL[t.status] || t.status) + '] → [' + (STATUS_LABEL[next] || next) + ']' }
+      ],
+      confirmLabel: '확인 후 실행 (' + (STATUS_LABEL[next] || next) + ')',
+      run: function () {
+        Promise.resolve(onTicketStatusChange(ticketNo, next, null)).then(function () {
+          var nt = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+          if (nt && nt.status === next) {
+            pushAIBot({ skipAutoActions: true, lead: '문의 ' + ticketNo + ' 상태를 [' + (STATUS_LABEL[next] || next) + '](으)로 바꿨어요.', actions: [{ label: '문의 카드 보기', act: 'showTicket:' + ticketNo }, { label: '문의·제보 탭 열기', act: 'goto:tickets' }] });
+          } else {
+            pushAIBot({ skipAutoActions: true, lead: '상태를 바꾸지 못했어요. 문의 카드에서 다시 확인해 주세요.' });
+          }
+        });
+      }
+    });
+  }
+  function proposeAICommentMod(commentId, action) {
+    if (State.mode === 'gate') return;
+    var c = State.comments.find(function (x) { return String(x.comment_id) === String(commentId); });
+    if (!c) { toast('대상 댓글을 찾을 수 없어요 · #' + commentId, 'warn'); return; }
+    var actionLabel = action === 'restore' ? '공개 복구' : action === 'remove' ? '숨김 유지' : '숨김 처리';
+    var nextLabel = action === 'restore' ? '공개(visible)' : action === 'remove' ? '숨김 확정(removed)' : '검토 대기(hidden_pending_review)';
+    var expect = action === 'restore' ? 'visible' : action === 'remove' ? 'removed' : 'hidden_pending_review';
+    openConfirmModal({
+      kind: 'ai-comment-mod',
+      title: '댓글 ' + actionLabel + ' 확인 (AI 제안)',
+      desc: '작업 도우미 AI가 댓글 #' + commentId + ' (' + (c.author_nick || '이웃') + ')을(를) [' + actionLabel + '] 할 것을 제안했어요. 아직 바뀌지 않았어요. [확인 후 실행]을 누르면 적용돼요.',
+      lines: [
+        { dot: 'amber', text: '대상 · 댓글 #' + commentId + ' · ' + (c.author_nick || '이웃') + ' · 현재 ' + (MOD_LABEL[c.moderation_status] || c.moderation_status) },
+        { dot: 'blue', text: '내용 · ' + truncate(String(c.body || '').replace(/\s+/g, ' '), 70) },
+        { dot: 'green', text: '변경 · [' + (MOD_LABEL[c.moderation_status] || c.moderation_status) + '] → [' + nextLabel + ']' }
+      ],
+      confirmLabel: '확인 후 실행 (' + actionLabel + ')',
+      run: function () {
+        Promise.resolve(moderateComment(commentId, action)).then(function () {
+          var nc = State.comments.find(function (x) { return String(x.comment_id) === String(commentId); });
+          if (nc && nc.moderation_status === expect) {
+            pushAIBot({ skipAutoActions: true, lead: '댓글 #' + commentId + '을(를) [' + actionLabel + '] 했어요.', actions: [{ label: '댓글·신고 탭 열기', act: 'goto:comments' }] });
+          } else {
+            pushAIBot({ skipAutoActions: true, lead: '댓글 #' + commentId + '을(를) [' + actionLabel + '] 하지 못했어요. 댓글·신고 탭에서 다시 확인해 주세요.' });
+          }
+        });
+      }
+    });
+  }
+  function proposeAISendDraft(ticketNo) {
+    if (State.mode === 'gate') return;
+    var t = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+    if (!t) { toast('대상 문의를 찾을 수 없어요 · ' + ticketNo, 'warn'); return; }
+    var draft = (AI.lastDraft && AI.lastDraftTicket === ticketNo) ? AI.lastDraft : makeDraft(t);
+    draft = String(draft || '').trim();
+    if (!draft) { toast('보낼 답장 초안이 비어 있어요', 'warn'); return; }
+    if (draft.length > REPLY_MAX) draft = draft.slice(0, REPLY_MAX);
+    var preview = truncate(draft.replace(/\s+/g, ' '), 120);
+    openConfirmModal({
+      kind: 'ai-ticket-reply',
+      title: '답장 초안 전송 확인 (AI 제안)',
+      desc: '작업 도우미 AI가 만든 답장 초안을 「' + ticketNo + '」 문의에 운영팀 답장으로 저장할 것을 제안했어요. 아직 저장되지 않았어요. [확인 후 전송]을 누르면 사용자의 「내 문의」에 답장이 표시돼요.',
+      lines: [
+        { dot: 'amber', text: '대상 · ' + ticketNo + ' · ' + (t.ticket_type || '문의') + ' · ' + (t.region || '지역 미지정') },
+        { dot: 'blue', text: '초안 · ' + preview + (draft.length > 120 ? ' (총 ' + draft.length + '자)' : '') }
+      ],
+      confirmLabel: '확인 후 전송',
+      run: function () {
+        var r = replyUi(ticketNo);
+        r.text = draft; r.editing = true; r.error = ''; r.busy = false;
+        Promise.resolve(sendTicketReply(ticketNo, false)).then(function () {
+          var nt = State.tickets.find(function (x) { return x.ticket_no === ticketNo; });
+          if (nt && String(nt.admin_reply || '') === draft) {
+            pushAIBot({ skipAutoActions: true, lead: '답장을 보냈어요 · 「' + ticketNo + '」 사용자가 「내 문의」에서 확인할 수 있어요.', actions: [{ label: '문의 카드 보기', act: 'showTicket:' + ticketNo }, { label: '문의·제보 탭 열기', act: 'goto:tickets' }] });
+          } else {
+            var err = replyUi(ticketNo).error || '권한 또는 네트워크 오류';
+            pushAIBot({ skipAutoActions: true, lead: '답장을 보내지 못했어요 · ' + err + '\n문의 카드의 답장 입력칸에서 내용을 확인한 뒤 다시 시도해 주세요.', actions: [{ label: '문의 카드 보기', act: 'showTicket:' + ticketNo }] });
+          }
+        });
+      }
+    });
+  }
+  function waitApiIdle(ms) {
+    var start = Date.now();
+    return new Promise(function (resolve) {
+      (function poll() {
+        if (!State.api.busy || Date.now() - start >= ms) { resolve(); return; }
+        setTimeout(poll, 120);
+      })();
+    });
+  }
+  function buildAPIStatusResponse() {
+    var models = ['health', 'ulsan', 'seoul'].map(apiRowModel);
+    var okN = models.filter(function (m) { return m.state === 'ok'; }).length;
+    var badN = models.filter(function (m) { return m.state === 'err' || m.state === 'warn'; }).length;
+    var lead = '실시간 API 상태를 다시 확인했어요. ' + (badN ? ((okN ? okN + '개 정상 · ' : '') + badN + '개 확인 필요') : '3개 모두 정상') + '.';
+    var lines = models.map(function (m) {
+      return {
+        dot: m.state === 'ok' ? 'green' : m.state === 'warn' ? 'amber' : m.state === 'err' ? 'red' : 'blue',
+        text: m.name + ' · ' + m.badge + ' · ' + m.http + (m.ms != null ? ' · ' + m.ms + 'ms' : '') + (m.sub ? ' — ' + m.sub : '')
+      };
+    });
+    return {
+      lead: lead, lines: lines, skipAutoActions: true,
+      actions: [{ label: 'API 상태 다시 체크', act: 'apiRecheck', kind: 'run' }, { label: '통계·잠금 탭 열기', act: 'goto:stats', kind: 'go' }]
+    };
+  }
+  async function runAIAPICheck() {
+    if (State.mode === 'gate') return;
+    if (State.mode !== 'live') {
+      pushAIBot({ skipAutoActions: true, lead: '데모 미리보기에서는 실시간 API 모니터를 조회하지 않아요. 로그인한 운영 콘솔에서 [API 상태 다시 체크]를 누르면 실제 상태를 확인해 드려요.', actions: [{ label: '통계·잠금 탭 열기', act: 'goto:stats' }] });
+      return;
+    }
+    toast('실시간 API 상태를 다시 확인하고 있어요…', 'info');
+    await waitApiIdle(9000);
+    if (State.mode !== 'live') return;
+    try { await apiRefresh(true, { silent: true }); } catch (e) {}
+    pushAIBot(buildAPIStatusResponse());
+  }
   function runAIAction(act) {
     if (!act) return;
     if (act.indexOf('goto:') === 0) {
@@ -3681,18 +4276,31 @@
     }
     if (act.indexOf('showTicket:') === 0) {
       var no = act.slice(10);
-      State.selectedTicketNo = no; State.filterType = 'all'; State.tab = 'tickets'; State.unseen.tickets = 0;
+      State.selectedTicketNo = no; State.filterType = 'all'; State.filterStatus = 'all'; State.tab = 'tickets'; State.unseen.tickets = 0;
       renderAll(); maybeCloseAINarrow();
       toast('문의 카드로 이동했어요 · ' + no, 'info');
       return;
     }
-    if (act.indexOf('draftFor:') === 0) { State.selectedTicketNo = act.slice(9); pushAIBot(buildDraftResponse()); return; }
+    if (act.indexOf('draftFor:') === 0) { State.selectedTicketNo = act.slice(9); AI.lastQuestion = ''; pushAIBot(buildDraftResponse()); return; }
     if (act === 'draftOldest') {
       var p = pendingTicketsSorted();
       State.selectedTicketNo = p.length ? p[0].ticket_no : null;
+      AI.lastQuestion = '';
       pushAIBot(buildDraftResponse());
       return;
     }
+    if (act.indexOf('ticketStatus:') === 0) {
+      var tp = act.split(':');
+      proposeAITicketStatus(tp[1], tp[2]);
+      return;
+    }
+    if (act.indexOf('commentMod:') === 0) {
+      var cp = act.split(':');
+      proposeAICommentMod(cp[1], cp[2]);
+      return;
+    }
+    if (act.indexOf('sendDraft:') === 0) { proposeAISendDraft(act.slice(10)); return; }
+    if (act === 'apiRecheck') { runAIAPICheck(); return; }
     switch (act) {
       case 'summary': case 'anomaly': case 'draft': case 'undo': runQuick(act); break;
       case 'copyDraft':
@@ -3717,7 +4325,7 @@
     $('aiDrawer').classList.add('open');
     $('aiDrawer').setAttribute('aria-hidden', 'false');
     $('aiBackdrop').hidden = window.innerWidth >= 1220;
-    if (!AI.greeted) { AI.greeted = true; pushAIBot(buildAIGreeting()); }
+    if (!AI.greeted) { AI.greeted = true; AI.lastQuestion = ''; pushAIBot(buildAIGreeting()); }
     updateAI();
   }
   function closeAI(silent) {
@@ -3931,6 +4539,20 @@
         if (State.tab === 'users') renderUserDrawer();
       }
       return;
+    } else if (table === 'support_tickets' && ev === 'DELETE') {
+      /* 사용자가 본인 문의를 삭제하면 열린 회원 상세의 문의 타임라인과 문의 수에서도 빼 줍니다. */
+      var dno = String((old && old.ticket_no) || (row && row.ticket_no) || '');
+      uid = String((old && old.user_id) || (row && row.user_id) || '');
+      if (uid && U.detailOpen && U.detail && String(U.selectedId) === uid && dno) {
+        U.detail.tickets = (U.detail.tickets || []).filter(function (tk) { return tk.ticket_no !== dno; });
+        if (State.tab === 'users') renderUserDrawer();
+      }
+      if (uid) {
+        var du = findUser(uid);
+        if (du) du.ticket_count = Math.max(0, (du.ticket_count || 0) - 1);
+        if (State.tab === 'users') renderUsers();
+      }
+      return;
     } else if (table === 'signal_comments' && ev === 'UPDATE') {
       uid = String((row && row.author_id) || (old && old.author_id) || '');
       if (uid && U.detailOpen && U.detail && String(U.selectedId) === uid) {
@@ -4124,7 +4746,11 @@
         d.signal_id ? el('button', { class: 'ud-sig mono', type: 'button', dataset: { sig: d.signal_id }, attrs: { title: '신호 ID 복사' }, text: d.signal_id }) : null
       ]),
       el('p', { class: 'ud-item-body', text: (d.ticket_type ? '[' + d.ticket_type + '] ' : '') + (d.description || '') }),
-      el('p', { class: 'ud-item-note', text: '상태 ' + (STATUS_LABEL[d.status] || d.status || '—') + (d.region ? ' · ' + d.region : '') })
+      el('p', { class: 'ud-item-note', text: '상태 ' + (STATUS_LABEL[d.status] || d.status || '—') + (d.region ? ' · ' + d.region : '') }),
+      ticketHasReply(d) ? el('p', { class: 'ud-item-note ud-reply-line' }, [
+        el('span', { class: 'ud-reply-badge', text: '운영팀 답장' }),
+        el('span', { class: 'ud-reply-text', text: truncate(String(d.admin_reply).replace(/\s+/g, ' '), 80) })
+      ]) : null
     ]);
   }
 
