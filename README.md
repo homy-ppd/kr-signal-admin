@@ -173,9 +173,9 @@
 
 ### 홈 화면 앱 아이콘 · PWA 메타 (다크 옵스)
 - `pages.yml` 은 `index.html`·`admin.js`·`styles.css`·`data/`·`vendor/`만 `_site/`로 복사하므로(워크플로 미수정), 아이콘·매니페스트는 `index.html` `<head>`에 **inline data URI**로 직접 넣었습니다.
-- 마스터 `app-icon.svg`(1024×1024) → `apple-touch-icon.png`(180×180) · `icon-192.png`(192×192) · `favicon.png`(64×64) · `manifest.webmanifest`(저장소 동봉 — Pages `_site/` 복사 대상은 아님).
-- 디자인: 딥 슬레이트 `#0B0F14` 배경 + 미세한 헤어라인 이너 링, 중앙 세로 신호등 실루엣(맨 아래 `#03C75A` 점등 · 위 두 칸 다크 그레이), 우하단 미니 슬레이트 배지 `>_`. 콘텐츠는 squircle 안전 여백 18% 안(신호등 196~764px · 배지 700~814px).
-- `<head>` 추가: `apple-touch-icon` 180 data URI · `icon` 64 data URI · `manifest` data URI(안에 192×192 아이콘 data URI, `short_name` `초록불 관리자`, `display` standalone, 테마/배경 `#0B0F14`) + `apple-mobile-web-app-capable`·`mobile-web-app-capable`·`apple-mobile-web-app-title="초록불 관리자"`·`apple-mobile-web-app-status-bar-style="black-translucent"`·`theme-color="#0B0F14"`.
+- 소스: 사용자 선택 앰버 다크 옵스 아이콘 `downloads/admin-exact-amber.png`(512×512) → `apple-touch-icon.png`(180×180, 14,827 B) · `icon-192.png`(192×192, 16,954 B) · `icon-512.png`(512×512, 86,129 B) · `favicon.png`(64×64, 3,456 B) · `manifest.webmanifest`(저장소 동봉 — Pages `_site/` 복사 대상은 아님). 256색 MEDIANCUT 팔레트(리사이즈 원본 대비 PSNR 42.9~43.5 dB) + zopfli 재압축. 이전 `app-icon.svg`(1024×1024, 초록 점등)는 초기 다크 옵스 마스터로 남겨 둡니다.
+- 디자인: 딥 네이비 배경 + 세로 신호등 실루엣(위 두 칸 다크 그레이 · 맨 아래 앰버 점등과 호박색 발광), 우하단 앰버 `>_` 터미널 배지.
+- `<head>` 추가: `apple-touch-icon` 180 data URI · `icon` 64 data URI · `manifest` data URI(안에 192×192·512×512 아이콘 data URI, `short_name` `초록불 관리자`, `display` standalone, 테마/배경 `#0B0F14`) + `apple-mobile-web-app-capable`·`mobile-web-app-capable`·`apple-mobile-web-app-title="초록불 관리자"`·`apple-mobile-web-app-status-bar-style="black-translucent"`·`theme-color="#0B0F14"`.
 - **한계(정직)**: iOS 는 `data:` URI `apple-touch-icon`을 일부 버전에서 무시하거나 홈 화면 추가 시 실제 HTTPS PNG 경로를 우선할 수 있습니다. Chrome 도 `data:` 매니페스트의 설치 가능성(installability)을 보장하지 않습니다. 실기기에서 아이콘이 안 잡히면 `pages.yml` 에 세 파일 복사 한 줄을 추가해 상대 경로로 참조하는 후속 작업이 필요합니다(현재는 지시대로 `pages.yml` 미수정).
 - 미리보기: `/workspace/browser/kr-admin-app-icon-preview.png`
 
