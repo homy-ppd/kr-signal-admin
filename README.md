@@ -323,6 +323,7 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `kr-signal-admin-verify/verify_aifix.py` — **댓글 권한 SQL · 힌트 레이아웃 · AI 신호 위치 lookup · 마크다운 렌더 검증**(정적 SQL pglast · 390px .hint · 컨텍스트 signalLookup/signal_region · 온디맨드 샤드 조회·세션 캐시·폴백 · 마크다운/XSS · Worker 503 폴백 · 라이브 배포 반영): **92 passed / 0 failed** (`aifix_report.json`)
   - `kr-signal-admin-verify/verify_ticket_reply.py` — **문의 답장 · 문의 탭 UI · AI 확인 후 원클릭 실행 버튼 · 환각 방어 검증**(정적 · 데모 1280/390 · 실서버 fake · SQL 미적용 42703/PGRST204/42501 · realtime · AI 버튼/모달/취소/실행/API 재체크/신뢰 등급 변경 안내): **129 passed / 0 failed** (`--live` 포함 137 · `ticket_reply_report.json`)
   - `kr-signal-admin-verify/verify_trust_level.py` — **회원 신뢰 등급 · 승급 후보 · 보정 카드 배지 · AI 연동 신규 검증**(정적 · 데모 1280/390(캡처 2장) · 실서버 fake(보강 조회·AI 버튼/모달/취소/RPC/배지·수동 저장·주의 변경) · SQL 미적용 PGRST202/42703/42501 · 일반 오류 XX000 · 부관리자 차단 · 라이브 배포 반영): **113 passed / 0 failed** (`--live` 포함 121 · `trust_level_report.json`)
+  - `kr-signal-admin-verify/verify_superadmin.py` — **최고관리자 격상 · 운영 권한 변경 · 메인 책임자(is_owner) 보호 신규 검증**(정적 SQL pglast + parse_plpgsql · 꺾쇠/백틱 0 · 데모 1280/390(캡처 2장) · 실서버 fake 메인 책임자/격상된 최고관리자 보호 · OWNER_PROTECTED/OWNER_ONLY/CANNOT_DEMOTE_SELF · PGRST202 · 42703 fallback · 부관리자 차단 · 라이브 배포 반영): **106 passed / 0 failed** (`--live` 포함 115 · `superadmin_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
@@ -337,6 +338,8 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `/workspace/browser/kr-admin-ticket-reply-mobile.png` — 390×844(@2x), 데모 문의·제보 탭(답장 입력칸 · 템플릿 · 버튼) 
   - `/workspace/browser/kr-admin-trust-desktop.png` — 1280×900, 데모 `회원` 탭(신뢰 등급 배지 · 승급 후보 · 추천/초대)
   - `/workspace/browser/kr-admin-trust-mobile.png` — 390×844(@2x), 데모 회원 상세 하단 시트(신뢰 등급 세그먼트 · 메모 · 등급 저장)
+  - `/workspace/browser/kr-admin-promote-team.png` — 1280×900, 데모 `운영진` 탭(메인 책임자 보호 배지 · 부관리자 행 `최고관리자로 격상` 버튼)
+  - `/workspace/browser/kr-admin-promote-modal.png` — 1280×900, 데모 최고관리자 격상 2단계 위험 확인 모달(경고 문구 · 확인 체크박스 · 비활성 버튼)
 - **문의 답장 SQL 안내**: `admin_reply` · `admin_replied_at` · `admin_replied_by` 컬럼과 UPDATE/DELETE 정책·트리거(`support_tickets_self_service_and_replies.sql`)는 `kr-signal` 쪽 작업에서 작성하며, 이 저장소에는 SQL 을 중복 생성하지 않았습니다. 사용자가 SQL Editor 에서 실행하기 전까지 답장 전송은 "support_tickets_self_service_and_replies.sql 적용 후 답장할 수 있어요" 안내와 함께 멈추고 상태 변경은 정상 동작합니다.
 - **신뢰 등급 SQL 안내**: `user_profiles.trust_level` · `trust_endorsements` · `admin_set_trust_level` RPC 는 `kr-signal` 쪽 `community_phase2.sql` 에서 작성하며, 이 저장소에는 SQL 을 중복 생성·실서버 실행하지 않았습니다. SQL 미적용 동안에는 `community_phase2.sql 적용 후 등급을 변경할 수 있어요` 안내 배너만 뜨고 회원 탭·다른 탭은 정상 동작합니다.
 - 커버 범위
@@ -362,7 +365,8 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
 - **`supabase/admin_users.sql` 도 미실행**: `admin_list_users()`·`admin_user_activity()`·`user_profiles` 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 `회원` 탭에 "admin_users.sql 적용 대기 중" 배너가 뜨고 다른 탭은 정상 동작합니다. 실행 후 실제 프로젝트에서 ① 가입 회원 목록에 이메일·닉네임·활동 건수가 맞게 나오는지 ② 회원 상세(수정·댓글·문의)와 실시간 갱신 ③ `auth.users` 트리거 부착 여부(권한 없으면 notice 후 건너뜀 — 신규 가입은 30초 자동 갱신으로 보임)를 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름만 검증).
 - **`supabase/allow_calibration_delete.sql`도 미실행**: 보정 삭제 DELETE 정책·`admin_delete_calibration` RPC 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 관리자 콘솔이 "보정 삭제 SQL 적용 후 사용할 수 있어요" 라고 안내합니다.
 - **Worker AI 배포 전**: `wrangler.toml [ai] binding = "AI"` + `POST /api/ai/admin` 은 아직 Cloudflare 에 배포하지 않았습니다. 배포 전에는 live 자유 질문도 "Workers AI 연결 대기 중 · 임시 규칙 응답" 배지와 함께 로컬 규칙으로 폴백합니다.
-- **관리자 콘솔 새 빌드(AI 업그레이드·보정 삭제)는 아직 라이브에 배포하지 않았습니다** — 로컬 커밋·승인 후 배포 예정.
+- **관리자 콘솔 최신 빌드(최고관리자 격상 · 메인 책임자 보호)는 라이브에 배포 완료** — GitHub Pages workflow_dispatch run `53298001107` 성공 · `verify_superadmin.py --live` 115 passed.
+- **`supabase/admin_promote_superadmin.sql` 도 미실행**: `is_owner` 열 · `is_owner()` · `admin_set_moderator_role` RPC 는 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 격상/강등 시도 시 `supabase/admin_promote_superadmin.sql 실행 필요` 안내만 뜨고(DB·화면 변화 0) 기존 부관리자 초대·해제는 정상 동작합니다. 실행 후 실제 프로젝트에서 ① 최초 관리자 1명이 자동으로 메인 책임자(`is_owner = true`)가 되는지 ② 메인 책임자가 부관리자→최고관리자 격상/강등/해제 ③ 격상된 최고관리자의 메인 책임자 보호(`OWNER_PROTECTED`)·격상 차단(`OWNER_ONLY`)을 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름·DB 규칙 분기만 검증).
 - **`supabase/admin_team_and_regions.sql`(2차 기능)도 미실행**: `is_admin()` · `moderator_invites` · `check_my_moderator_invite()` · `site_settings` · `site_settings` Realtime 은 승인 후 SQL Editor 에서 실행해야 켜집니다. 실행 전에는 운영진 탭에서 초대 명단 자리에 안내문이, 주요 지역 저장 시 `site_settings 테이블이 아직 없어요` 안내가 뜹니다(기본 5개 도시·일반 사이트는 정상 동작). 실행 후 실제 프로젝트에서 ① 초대→가입·인증→자동 승격 ② 주요 지역 저장→일반 사이트 실시간 반영을 한 번 더 확인해야 합니다(현재는 fake Supabase 로 클라이언트 흐름만 검증).
 - **Realtime private 채널·realtime.messages RLS(7-b)** 도 같은 SQL에 포함되어 있어, SQL 실행 전에는 실제 Realtime 구독이 승인되지 않습니다. 위 D는 fake 클라이언트로 `private:true` 옵션·흐름만 검증한 것이므로, SQL 실행 후 실제 프로젝트에서 `실시간 연결됨`을 한 번 더 확인해야 합니다.
 - **실제 Supabase 로그인/Realtime 실연동**은 SQL 실행 전이라 실서버에서 확인하지 못했고, 위 D는 fake 클라이언트로 클라이언트 로직·권한 분기를 검증한 것입니다.
