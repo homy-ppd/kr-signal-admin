@@ -295,9 +295,9 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   - `kr-signal-admin-verify/verify_api_monitor.py` (+ `api_fixtures/` Worker 목업) — 실시간 공공 API 상태판·한도 보호·다크 옵스 콘솔: **59 passed / 0 failed** (`api_monitor_report.json`)
   - `kr-signal-admin-verify/verify_users.py` — **회원 탭 신규 검증**(정적 + SQL pglast 파싱 · 데모 검색/정렬/상세 서랍/복사/XSS · 실서버 fake RPC·Realtime 즉시 갱신·신규 가입·30초 감시 · 부관리자 차단·SQL 미실행 안내 · 라이브 배포·게이트 보안): **123 passed / 0 failed** (`users_report.json`)
   - `kr-signal-admin-verify/live_verify.py` — GitHub Pages 라이브(비로그인 게이트·다크 콘솔·Worker 요청 0·다크 옵스 앱 아이콘/PWA 메타·manifest 파싱): **84 passed / 0 failed** (`live_report.json`)
-  - `kr-signal-admin-verify/verify_aifix.py` — **댓글 권한 SQL · 힌트 레이아웃 · AI 신호 위치 lookup · 마크다운 렌더 신규 검증**(정적 SQL pglast · 390px .hint · 컨텍스트 signalLookup/signal_region · 온디맨드 샤드 조회·세션 캐시·폴백 · 마크다운/XSS · Worker 503 폴백 · 라이브 배포 반영 + 라이브 캡처 2장): **83 passed / 0 failed** (`aifix_report.json`)
-  - `kr-signal-admin-verify/verify_ticket_reply.py` — **문의 답장 · 문의 탭 UI · AI 확인 후 원클릭 실행 버튼 · 환각 방어 검증**(정적 · 데모 1280/390 · 실서버 fake · SQL 미적용 42703/PGRST204/42501 · realtime · AI 버튼/모달/취소/실행/API 재체크/신뢰 등급 변경 안내): **129 passed / 0 failed** (`ticket_reply_report.json`)
-  - `kr-signal-admin-verify/verify_trust_level.py` — **회원 신뢰 등급 · 승급 후보 · 보정 카드 배지 · AI 연동 신규 검증**(정적 · 데모 1280/390(캡처 2장) · 실서버 fake(보강 조회·AI 버튼/모달/취소/RPC/배지·수동 저장·주의 변경) · SQL 미적용 PGRST202/42703/42501 · 일반 오류 XX000 · 부관리자 차단 · 라이브 배포 반영): **113 passed / 0 failed** (`trust_level_report.json`)
+  - `kr-signal-admin-verify/verify_aifix.py` — **댓글 권한 SQL · 힌트 레이아웃 · AI 신호 위치 lookup · 마크다운 렌더 검증**(정적 SQL pglast · 390px .hint · 컨텍스트 signalLookup/signal_region · 온디맨드 샤드 조회·세션 캐시·폴백 · 마크다운/XSS · Worker 503 폴백 · 라이브 배포 반영): **92 passed / 0 failed** (`aifix_report.json`)
+  - `kr-signal-admin-verify/verify_ticket_reply.py` — **문의 답장 · 문의 탭 UI · AI 확인 후 원클릭 실행 버튼 · 환각 방어 검증**(정적 · 데모 1280/390 · 실서버 fake · SQL 미적용 42703/PGRST204/42501 · realtime · AI 버튼/모달/취소/실행/API 재체크/신뢰 등급 변경 안내): **129 passed / 0 failed** (`--live` 포함 137 · `ticket_reply_report.json`)
+  - `kr-signal-admin-verify/verify_trust_level.py` — **회원 신뢰 등급 · 승급 후보 · 보정 카드 배지 · AI 연동 신규 검증**(정적 · 데모 1280/390(캡처 2장) · 실서버 fake(보강 조회·AI 버튼/모달/취소/RPC/배지·수동 저장·주의 변경) · SQL 미적용 PGRST202/42703/42501 · 일반 오류 XX000 · 부관리자 차단 · 라이브 배포 반영): **113 passed / 0 failed** (`--live` 포함 121 · `trust_level_report.json`)
 - 스크린샷
   - `/workspace/browser/kr-admin-desktop.png` — 1280×900, 데모 `지도·신호` 탭 + 도우미 AI 열림(미처리 요약 응답)
   - `/workspace/browser/kr-admin-mobile.png` — 390×844(@2x), 데모 `문의·제보` 탭
