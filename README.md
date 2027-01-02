@@ -3,7 +3,7 @@
 박대원 님이 들어 주신 피드백·수정사항·신고를 **바로바로(실시간)** 확인하고 처리하는 운영 콘솔입니다.
 기존 일반 사이트(`homy-ppd/kr-signal`)와는 완전히 분리된 독립 폴더이며, 그쪽 파일은 수정·배포하지 않았습니다.
 
-- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` · `supabase/allow_calibration_delete.sql` · `supabase/admin_users.sql` 4종(★ 모두 미실행·승인 대기)
+- 구성: `index.html` · `styles.css` · `admin.js` · `vendor/supabase.min.js`(v2.121.0 UMD, MIT) · `data/index.json`(커버리지 스냅샷) · `supabase/admin_rls.sql` · `supabase/admin_team_and_regions.sql` · `supabase/allow_calibration_delete.sql` · `supabase/admin_users.sql` · `supabase/admin_promote_superadmin.sql` · `supabase/fix_moderator_comment_update.sql` (★ SQL 모두 미실행·승인 대기)
 - 로컬 실행: `cd web-apps/kr-signal-admin && python3 -m http.server 8080` → `http://localhost:8080/`
 - 라이브: `https://homy-ppd.github.io/kr-signal-admin/` — GitHub Pages(`.github/workflows/pages.yml`). 배포 빌드에서 `ENABLE_DEMO_PREVIEW = false`(프로덕션)로 바꾸고 `KAKAO_JS_KEY`는 `workflow_dispatch` 입력·저장소 secret/variable 로만 주입합니다(저장소에는 자리표시자만).
 
@@ -90,7 +90,7 @@
   3. `최근 보정` — `signal_edits`, 닉네임·신호 ID·변경 값(초록/점멸/빨강/주기)·**신뢰도**(signal_states.confirm_count 기준 높음≥3·보통2·낮음1)·**이상값 경고**(초록 8~90초 · 빨강 15~180초 · 점멸 3~20초 · 주기 30~240초 밖)·**작성자 신뢰 배지**(`trusted`→`✓ 신뢰` · `caution`→`주의`).
   4. `지도·신호` — 아래 3장.
   5. `통계·잠금` — `data/index.json` 시도별 커버리지 막대(14개 시도, 총 104,697곳) + `locked_signal_prefixes`/`locked_signal_ids` 현황 + 지도 잠금 데모 신호.
-  6. `운영진` — 최고관리자(`admin`) 전용 **부관리자 이메일 초대·해제** (아래 3-1).
+  6. `운영진` — 최고관리자(`admin`) 전용 **부관리자 이메일 초대·해제 + 최고관리자 격상·강등(메인 책임자 전용 · 메인 책임자 보호)** (아래 3-1 · 3-5).
   7. `주요 지역` — **주요 지역(상단 지역 칩·전국 현황 바로가기) 편집·저장** → 일반 사이트(kr-signal)에 실시간 반영 (아래 3-1).
 - **반응형**: 데스크톱 ≥1024 사이드바, ≤1023 상단 7탭 바(390px에서는 탭 바를 가로로 스크롤), 모바일 390×844에서 가로 오버플로 0.
 
@@ -285,6 +285,31 @@ SQL 미실행 상태에서는 이 RPC 가 없어 조용히 무시되고 기존 �
   4. `notify pgrst, 'reload schema';`
 - **실행 방법**: Supabase SQL Editor `https://supabase.com/dashboard/project/aevucdwmfnqmxzpsnsfa/sql/new` 에 파일 전체를 붙여넣고 **Run** → 관리자 콘솔 새로고침(`?v=...`). 실행 순서: `… → admin_rls.sql → admin_team_and_regions.sql → admin_users.sql → ★ fix_moderator_comment_update.sql`.
 - **검증 상태**: 정적(SQL 문법·정책·함수 분기·꺾쇠 0개)과 클라이언트 fake 흐름만 검증했습니다. 실서버 SQL 미실행이며 `signal_comments` 의 moderator 권한으로 실제 PATCH 하는 동작은 **사용자 실기기 확인 대기**입니다(anon-key REST 직접 호출은 차단 401 수준만 확인 가능).
+
+---
+
+## 3-5. 최고관리자 격상 · 메인 책임자(is_owner) 보호 — `supabase/admin_promote_superadmin.sql` (★ 미실행 · 승인 대기)
+
+실행 순서: `… → admin_rls.sql → admin_team_and_regions.sql → admin_users.sql → ★ admin_promote_superadmin.sql` (여러 번 실행해도 안전·idempotent · 꺾쇠 기호와 백틱 0건이라 SQL Editor 에 그대로 복붙 가능).
+
+### ① SQL — `admin_set_moderator_role(p_user_id uuid, p_role text, p_note text default null)`
+- `signal_moderators.is_owner boolean not null default false` 열 추가. 아직 `is_owner = true` 행이 하나도 없을 때만 기존 `role = 'admin'` 중 가장 먼저 등록된 1명(`order by created_at asc nulls last, user_id asc limit 1`)을 **메인 책임자**로 자동 지정합니다(두 번째 실행부터는 바뀌지 않음).
+- `public.is_owner()` — 현재 로그인 사용자가 `is_owner = true and role = 'admin'` 인지 반환(`security definer`, `set search_path = public`, `anon` 차단, `authenticated` 만 실행).
+- `admin_set_moderator_role` — `security definer` · 첫 줄 `public.is_admin()` 검사(`ADMIN_ONLY` 42501). `p_role = 'admin' | 'moderator' | 'none'`.
+  - 대상이 **메인 책임자(`is_owner = true`)** 이면 누구도 강등·해제·수정 불가 → `OWNER_PROTECTED` 42501.
+  - **`'admin'` 부여 · 기존 `admin` 행 강등·해제는 메인 책임자(`is_owner()`)만** 가능 → `OWNER_ONLY` 42501.
+  - 자기 자신 강등·해제 차단(`CANNOT_DEMOTE_SELF` 42501) · 마지막 최고관리자 보호(`LAST_ADMIN` 42501) · `INVALID_ROLE`/`INVALID_USER`(22023).
+  - `admin`/`moderator` → `signal_moderators` upsert(빈 메모면 기존 메모 유지 · 메모 120자) / `none` → 행 삭제. `is_owner` 열은 이 함수로도 바꾸지 않고 클라이언트 UPDATE 권한도 회수합니다.
+  - `signal_moderators` DELETE RLS 정책에 `role is distinct from 'admin' and is_owner = false` 보호를 다시 보장합니다.
+- 전체 고정 규칙 문구: `최고관리자 권한을 부여하면 모든 회원 정보, 댓글·문의, 운영진 초대·해제 및 다른 회원 격상 권한을 갖게 돼요.`
+
+### ② 콘솔 UI — 메인 책임자만 격상·강등, 메인 책임자는 누구도 변경 불가
+- **운영진 탭**: `👑 메인 책임자` 행은 `본인 · 최고관리자`(본인) 또는 `보호 계정` 배지만 보이고 버튼이 없습니다(다른 최고관리자가 볼 때는 `메인 책임자 계정은 보호되어 변경할 수 없어요` 안내). 일반 `최고관리자`(격상된 사람, `is_owner = false`) 행은 메인 책임자에게만 `부관리자로 변경` · `권한 해제` 버튼이 보입니다. 부관리자 행에는 기존 `부관리자 해제` 를 유지하고 메인 책임자에게만 `최고관리자로 격상` 버튼이 추가됩니다.
+- **2단계 위험 확인 모달**: `최고관리자로 격상` 을 누르면 경고 문구 강조 + 확인 체크박스가 나타나고, 체크해야만 `[최고관리자로 격상]` 버튼이 활성화됩니다. 확인해야만 `sb.rpc('admin_set_moderator_role', { p_user_id, p_role, p_note })` 를 호출합니다. 취소하면 RPC 0회이며, 성공 시 운영진 목록 · 회원 목록/상세 배지가 즉시 갱신되고 토스트가 뜹니다.
+- **회원 상세 서랍**: 신뢰 등급 패널(`#udTrust`)과 **별도로** `운영 권한` 패널(`#udAdminRole`) — 현재 권한 배지(`일반`/`부관리자`/`최고관리자`/`👑 메인 책임자`) + 세그먼트(메인 책임자에게는 3개, 격상된 최고관리자에게는 일반/부관리자 2개) + 변경 시 확인 모달. 본인 행과 메인 책임자 행은 버튼이 없고 보호 문구가 표시됩니다.
+- **SQL 미적용 방어**: RPC 가 없으면(`PGRST202`/`42883`) `supabase/admin_promote_superadmin.sql 실행 필요` 안내만 표시하고 아무것도 바꾸지 않습니다. `is_owner` 열이 없으면(`42703`) 로그인·운영진 목록은 그대로 동작하고(`ownerPending`) 격상 버튼을 숨깁니다. 기존 기능(초대·해제·회원 신뢰 등급·문의 답장·AI·댓글·신고·API 모니터)은 그대로입니다.
+- **작업 도우미 AI `tabCapabilities`**: `회원` 에 운영 권한(일반/부관리자/최고관리자) 변경 가능(최고관리자 격상·강등은 메인 책임자만 · 메인 책임자 보호), `운영진` 에 최고관리자 격상 · 부관리자 변경/권한 해제를 간결히 반영했습니다.
+- **검증**: `verify_superadmin.py` — 정적(SQL pglast · 꺾쇠 0 · 규칙) + 데모(모달·체크박스·격상/강등/해제·운영 권한 패널·스크린샷 2장) + 실서버 fake(메인 책임자 / 격상된 최고관리자 보호 · OWNER_PROTECTED/OWNER_ONLY/CANNOT_DEMOTE_SELF · PGRST202 · 42703 fallback · 부관리자 차단) + 라이브.
 
 ---
 

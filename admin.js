@@ -77,6 +77,16 @@
   var FEATURED_MAX = 12;
   var ROLE_LABEL = { admin: '최고관리자', moderator: '부관리자', demo: '데모 미리보기' };
   var SITE_SETTINGS_KEY = 'featured_regions';
+  /* ── 운영 권한 변경 · 메인 책임자(is_owner) 보호 (supabase/admin_promote_superadmin.sql) ──
+     · 최고관리자(admin)가 [운영진] 탭·[회원] 상세의 「운영 권한」 패널에서 운영 권한을 바꿉니다.
+     · 최고관리자 격상과 최고관리자 강등·해제는 메인 책임자(is_owner)만 가능합니다.
+     · 메인 책임자 계정은 누구도 변경할 수 없습니다(UI 숨김 + DB OWNER_PROTECTED). */
+  var ADMIN_ROLE_LABEL = { admin: '최고관리자', moderator: '부관리자', none: '일반', user: '일반' };
+  var ADMIN_ROLE_SQL_MSG = 'supabase/admin_promote_superadmin.sql 실행 필요 — Supabase SQL Editor에서 실행하면 운영 권한 변경이 켜져요.';
+  var SUPERADMIN_WARN = '최고관리자 권한을 부여하면 모든 회원 정보, 댓글·문의, 운영진 초대·해제 및 다른 회원 격상 권한을 갖게 돼요.';
+  var OWNER_PROTECTED_MSG = '메인 책임자 계정은 보호되어 변경할 수 없어요';
+  var OWNER_ONLY_MSG = '최고관리자 격상·강등은 메인 책임자만 할 수 있어요';
+  var DEFAULT_CONFIRM_NOTE = '작업 도우미 AI는 제안만 만들고 상태를 직접 바꾸지 않아요. [확인 후 실행]을 눌러야 적용되고, 실행 결과는 변경 이력(누가·언제·이전 값)에 감사 로그로 기록됩니다.';
 
   /* ── 실시간 공공 API 상태 모니터 (읽기 전용) ───────────────────────────────
      · 로그인(live) 상태에서만 조회합니다. 게이트(비로그인)에서는 요청 0건.
@@ -96,7 +106,7 @@
   var CFG = { url: '', key: '', valid: false, hasLib: false };
 
   var State = {
-    mode: 'gate', user: null, role: '', sb: null, channel: null,
+    mode: 'gate', user: null, role: '', isOwner: false, sb: null, channel: null,
     tab: 'tickets', filterType: 'all', filterComment: 'all', filterStatus: 'all',
     ticketReply: {},      // ticket_no → { editing, text, busy, error } (운영팀 답장 편집 상태)
     replyFocusNo: null,
@@ -114,7 +124,7 @@
     rt: { status: 'off', everConnected: false },
     _prevSummary: null,
     promoted: false,
-    team: { invites: [], moderators: [], loaded: false, loading: false, error: '', inviteError: '', busy: false },
+    team: { invites: [], moderators: [], loaded: false, loading: false, error: '', inviteError: '', busy: false, ownerPending: false, roleBusy: false, roleMsg: '' },
     users: {
       list: [], loaded: false, loading: false, error: '', pending: false,
       query: '', sort: 'recent_join', lastAt: 0, pollTimer: null, reloadTimer: null,
@@ -445,6 +455,7 @@
   async function verifyModerator(user) {
     State.user = user;
     State.promoted = false;
+    State.isOwner = false;
     showGate({ checking: true, checkingText: '관리자 권한을 확인하고 있어요…' });
     /* 초대받은 이메일 + 메일 인증을 마친 계정이면 부관리자로 자동 승격(서버 RPC · security definer · moderator 전용 role).
        SQL(admin_team_and_regions.sql) 미실행이면 함수가 없어 오류가 오지만 조용히 무시하고 기존 권한 확인으로 넘어갑니다. */
@@ -452,11 +463,21 @@
       var claim = await State.sb.rpc('check_my_moderator_invite');
       if (claim && !claim.error && claim.data && claim.data.promoted === true) State.promoted = true;
     } catch (eClaim) { /* 초대 승격은 덤 — 실패해도 권한 확인은 그대로 진행 */ }
-    var role = null, err = null;
+    var role = null, err = null, ownerRow = false;
     try {
-      var res = await State.sb.from('signal_moderators').select('role').eq('user_id', user.id).maybeSingle();
-      if (res && res.error) err = res.error;
-      else role = res && res.data ? res.data.role : null;
+      var res = await State.sb.from('signal_moderators').select('role,is_owner').eq('user_id', user.id).maybeSingle();
+      if (res && res.error) {
+        var rc = String(res.error.code || ''), rm = String(res.error.message || '');
+        if (rc === '42703' || rc === 'PGRST204' || /is_owner/i.test(rm)) {
+          /* admin_promote_superadmin.sql 미적용 — is_owner 열이 없어도 기존 권한 확인은 그대로 진행 */
+          var res1 = await State.sb.from('signal_moderators').select('role').eq('user_id', user.id).maybeSingle();
+          if (res1 && res1.error) err = res1.error;
+          else { role = res1 && res1.data ? res1.data.role : null; ownerRow = false; }
+        } else err = res.error;
+      } else {
+        role = res && res.data ? res.data.role : null;
+        ownerRow = !!(res && res.data && res.data.is_owner === true && role === 'admin');
+      }
     } catch (e2) { err = e2; }
     if (err) {
       // fail-closed — 권한 테이블을 확인할 수 없으면 절대 들여보내지 않습니다.
@@ -469,6 +490,7 @@
       showGate({ denied: true, email: user.email || '' });
       return;
     }
+    State.isOwner = ownerRow;
     await enterLive(user, role);
   }
 
@@ -612,7 +634,7 @@
     stopApiMonitor();
     clearSessionTimer();
     State.mode = 'demo';
-    State.user = null; State.role = 'demo';
+    State.user = null; State.role = 'demo'; State.isOwner = true;
     State.loadError = ''; State.loading = false;
     State.newTickets = {}; State.newComments = {}; State.newEdits = {};
     State.unseen = { tickets: 0, comments: 0, edits: 0 };
@@ -3228,11 +3250,11 @@
     '최근 보정': '보정 내역 확인 · 이상값 점검(범위 밖 경고) · 신뢰도(확인 수) 표시 · 작성자 신뢰 배지(✓ 신뢰/주의) · 보정 삭제(원본 기본값 복원 · 감사 로그)',
     '지도·신호': '신호등 추가/수정/소프트 삭제/복구 · 되돌리기 · 변경 이력(감사 로그) · 공유 보정 삭제',
     '통계·잠금': '시도별 커버리지 · 잠금 접두사/ID 현황 (읽기 전용)',
-    '회원': '회원 목록·이메일·닉네임·활동 내역 열람 및 최고관리자의 신뢰 등급(일반/신뢰/주의) 변경 가능',
-    '운영진': '부관리자 이메일 초대 · 대기 초대 삭제 · 부관리자 해제 (최고관리자 전용)',
+    '회원': '회원 목록·이메일·닉네임·활동 내역 열람 및 최고관리자의 신뢰 등급(일반/신뢰/주의) 변경 가능' + ' · 운영 권한(일반/부관리자/최고관리자) 변경 가능(최고관리자 격상·강등은 메인 책임자만 · 메인 책임자 보호)',
+    '운영진': '부관리자 이메일 초대 · 대기 초대 삭제 · 부관리자 해제 · 최고관리자 격상 · 최고관리자 부관리자 변경/권한 해제 (최고관리자 전용 · 격상·강등은 메인 책임자만 · 메인 책임자 계정 보호)',
     '주요 지역': '상단 지역 칩 · 전국 현황 주요 지역 순서 편집/저장'
   };
-  var AI_CAPS_NOTE = 'tabCapabilities 는 관리자 콘솔의 실제 기능 전부입니다. 여기에 없는 기능(예: 회원 승인, 회원 수정 이력 설정, 신호 검색 탭)은 존재하지 않으므로 절대 안내하거나 지어내지 마세요. 최고관리자는 [회원] 탭의 회원 상세에서 신뢰 등급(일반/신뢰/주의)을 변경할 수 있고, AI는 [신뢰 회원으로 변경] 확인 버튼으로 제안만 합니다(클릭·모달 확인 후 admin_set_trust_level RPC).';
+  var AI_CAPS_NOTE = 'tabCapabilities 는 관리자 콘솔의 실제 기능 전부입니다. 여기에 없는 기능(예: 회원 승인, 회원 수정 이력 설정, 신호 검색 탭)은 존재하지 않으므로 절대 안내하거나 지어내지 마세요. 최고관리자는 [회원] 탭의 회원 상세에서 신뢰 등급(일반/신뢰/주의)을 변경할 수 있고, 운영 권한(일반/부관리자/최고관리자)도 변경할 수 있습니다. 다만 최고관리자 격상·강등은 메인 책임자(is_owner)만 가능하고 메인 책임자 계정은 보호됩니다. AI는 [신뢰 회원으로 변경] 확인 버튼으로 제안만 합니다(클릭·모달 확인 후 admin_set_trust_level RPC).';
   /* ── 회원 신뢰 등급 질문·변경 요청 (데모·실서버 공통) ──
      · "OO 신뢰 가능으로 바꿔" / "OO 신뢰 회원으로 올려줘" → 해당 닉네임 회원을 찾아
        [신뢰 회원으로 변경](확인 모달 → admin_set_trust_level RPC) · [회원 탭 열기] 버튼을 제안합니다.
@@ -3941,10 +3963,15 @@
       desc: spec.desc || '',
       lines: spec.lines || [],
       confirmLabel: spec.confirmLabel || '확인 후 실행',
+      requireCheck: spec.requireCheck || '',
+      warn: !!spec.warn,
       run: typeof spec.run === 'function' ? spec.run : null
     };
     var badgeEl = $('confirmBadge');
-    if (badgeEl) badgeEl.textContent = spec.badge || '관리자 확인 필요 · AI 제안';
+    if (badgeEl) {
+      badgeEl.textContent = spec.badge || '관리자 확인 필요 · AI 제안';
+      badgeEl.classList.toggle('danger', !!spec.warn);
+    }
     $('confirmTitle').textContent = State.proposal.title;
     $('confirmDesc').textContent = State.proposal.desc;
     var box = $('confirmDetails'); box.textContent = '';
@@ -3955,7 +3982,19 @@
       ]));
     });
     box.hidden = !State.proposal.lines.length;
-    $('confirmOkBtn').textContent = State.proposal.confirmLabel;
+    var noteEl = $('confirmNote');
+    if (noteEl) noteEl.textContent = spec.note || DEFAULT_CONFIRM_NOTE;
+    var cw = $('confirmCheckWrap'), cc = $('confirmCheck'), cl = $('confirmCheckLabel');
+    var needCheck = !!spec.requireCheck;
+    if (cw && cc) {
+      cw.hidden = !needCheck;
+      cc.checked = false;
+      cc.onchange = function () { var ok = $('confirmOkBtn'); if (ok) ok.disabled = needCheck && !cc.checked; };
+      if (cl) cl.textContent = spec.requireCheck || '확인했습니다';
+    }
+    var okBtn = $('confirmOkBtn');
+    okBtn.textContent = State.proposal.confirmLabel;
+    okBtn.disabled = needCheck;
     $('confirmModal').hidden = false;
     $('confirmBackdrop').hidden = false;
     document.body.classList.add('confirm-open');
@@ -3965,11 +4004,19 @@
     State.proposal = null;
     var m = $('confirmModal'); if (m) m.hidden = true;
     var b = $('confirmBackdrop'); if (b) b.hidden = true;
+    var cw = $('confirmCheckWrap'), cc = $('confirmCheck');
+    if (cw) cw.hidden = true;
+    if (cc) { cc.checked = false; cc.onchange = null; }
+    var ok = $('confirmOkBtn'); if (ok) ok.disabled = false;
+    var noteEl = $('confirmNote'); if (noteEl) noteEl.textContent = DEFAULT_CONFIRM_NOTE;
+    var badgeEl = $('confirmBadge'); if (badgeEl) badgeEl.classList.remove('danger');
     document.body.classList.remove('confirm-open');
   }
   function onConfirmOk() {
     var p = State.proposal;
     if (!p) return;
+    var cw = $('confirmCheckWrap'), cc = $('confirmCheck');
+    if (p.requireCheck && cw && !cw.hidden && cc && !cc.checked) return;
     closeConfirmModal();
     if (p.run) p.run();
   }
@@ -5202,6 +5249,70 @@
     ]));
   }
 
+  /* ── 운영 권한 패널 (#udAdminRole) — 신뢰 등급 패널과 별도 · 메인 책임자 보호 ── */
+  function adminRoleBadgeEl(role, isOwner) {
+    if (isOwner) return el('span', { class: 'role-pill adm-owner', text: '👑 메인 책임자' });
+    var r = (role === 'admin' || role === 'moderator') ? role : 'user';
+    return el('span', { class: 'role-pill role-' + r, text: USER_ROLE_LABEL[r] || '일반' });
+  }
+  function renderUserAdminRole(u) {
+    var box = $('udAdminRole'); if (!box) return;
+    box.textContent = '';
+    if (!u) return;
+    var uid = String(u.user_id || '');
+    var role = (u.role === 'admin' || u.role === 'moderator') ? u.role : 'user';
+    var owner = role === 'admin' && ownerRowOf(uid);
+    var self = isSelfUid(uid);
+    box.appendChild(el('div', { class: 'ud-trust-top' }, [
+      el('span', { class: 'ud-trust-k', text: '운영 권한' }),
+      adminRoleBadgeEl(role, owner),
+      (self && owner) ? el('span', { class: 'tm-badge tm-owner', text: '본인 · 최고관리자' }) : null
+    ]));
+    if (owner) {
+      box.appendChild(el('p', { class: 'ud-trust-ro ud-role-protect', text: OWNER_PROTECTED_MSG }));
+      return;
+    }
+    if (!canManageTeam()) {
+      box.appendChild(el('p', { class: 'ud-trust-ro', text: '읽기 전용 · 최고관리자(admin)만 운영 권한을 변경할 수 있어요.' }));
+      return;
+    }
+    if (self) {
+      box.appendChild(el('p', { class: 'ud-trust-ro', text: '본인 권한은 스스로 바꿀 수 없어요 · 본인 · 최고관리자 · ' + OWNER_ONLY_MSG }));
+      return;
+    }
+    if (role === 'admin' && !isOwnerSelf()) {
+      box.appendChild(el('p', { class: 'ud-trust-ro', text: OWNER_ONLY_MSG }));
+      return;
+    }
+    if (State.team.ownerPending) {
+      box.appendChild(el('p', { class: 'trust-msg err ud-role-pending', text: ADMIN_ROLE_SQL_MSG }));
+      return;
+    }
+    var ownerSelf = isOwnerSelf();
+    var opts = ownerSelf ? [['user', '일반'], ['moderator', '부관리자'], ['admin', '최고관리자']] : [['user', '일반'], ['moderator', '부관리자']];
+    var seg = el('div', { class: 'trust-seg role-seg', attrs: { role: 'group', 'aria-label': '운영 권한 선택' } });
+    opts.forEach(function (it) {
+      var active = role === it[0];
+      var btn = el('button', {
+        class: 'trust-seg-btn role-' + it[0] + (active ? ' on' : ''), type: 'button',
+        dataset: { adminRole: it[0] }, attrs: { 'aria-pressed': active ? 'true' : 'false' },
+        text: it[1],
+        on: { click: function () {
+          if (active) return;
+          var next = it[0] === 'user' ? 'none' : it[0];
+          proposeModeratorRole(uid, next, 'drawer');
+        } }
+      });
+      btn.disabled = !!State.team.roleBusy;
+      seg.appendChild(btn);
+    });
+    box.appendChild(seg);
+    box.appendChild(el('p', { class: 'ud-trust-ro', text: ownerSelf ? '변경 시 확인 모달 · 최고관리자 격상은 경고 + 체크박스 2단계 확인' : ('부관리자 임명·해제만 가능 · ' + OWNER_ONLY_MSG) }));
+    if (State.team.roleMsg) {
+      box.appendChild(el('p', { class: 'trust-msg err ud-role-msg', id: 'udRoleMsg', attrs: { role: 'alert' }, text: State.team.roleMsg }));
+    }
+  }
+
   function renderUserDrawer() {
     var d = $('userDrawer'), bd = $('userDrawerBackdrop');
     if (!d) return;
@@ -5227,6 +5338,7 @@
     meta.appendChild(el('span', { class: 'ud-metaitem', text: '최근 접속 ' + (u.last_sign_in_at ? fmtRel(u.last_sign_in_at) : '기록 없음') }));
     meta.appendChild(el('span', { class: 'ud-metaitem', text: '수정 ' + fmtNum(u.edit_count) + ' · 댓글 ' + fmtNum(u.comment_count) + ' · 문의 ' + fmtNum(u.ticket_count) }));
     renderUserTrust(u);
+    renderUserAdminRole(u);
     Array.prototype.forEach.call(document.querySelectorAll('#udTabs .ud-tab'), function (b) {
       var on = b.getAttribute('data-ud') === U.detailTab;
       b.classList.toggle('on', on);
@@ -5274,6 +5386,28 @@
   }
   function canManageTeam() { return State.mode === 'demo' || (State.mode === 'live' && State.role === 'admin'); }
   function canEditRegions() { return State.mode === 'demo' || (State.mode === 'live' && (State.role === 'admin' || State.role === 'moderator')); }
+  /* ── 메인 책임자(is_owner) 판정 · 보호 헬퍼 ── */
+  function isOwnerRow(m) { return !!(m && m.role === 'admin' && m.is_owner === true); }
+  function isSelfUid(uid) {
+    var s = String(uid || '');
+    if (!s) return false;
+    if (State.mode === 'demo') return s === 'demo-u-admin';
+    return !!(State.user && String(State.user.id) === s);
+  }
+  function isOwnerSelf() {
+    if (State.mode === 'demo') return true;
+    if (State.mode !== 'live' || !State.user) return false;
+    if (State.isOwner === true) return true;
+    var self = (State.team.moderators || []).find(function (x) { return String(x.user_id) === String(State.user.id); });
+    return isOwnerRow(self);
+  }
+  function ownerRowOf(uid) {
+    var s = String(uid || '');
+    var m = (State.team.moderators || []).find(function (x) { return String(x.user_id) === s; });
+    return isOwnerRow(m);
+  }
+  /* 최고관리자 격상·강등 버튼: 메인 책임자에게만 활성화 (SQL 미적용 ownerPending 이면 비활성) */
+  function canPromoteRoles() { return canManageTeam() && isOwnerSelf() && !State.team.ownerPending; }
 
   function buildDemoTeamAndRegions() {
     var now = Date.now();
@@ -5282,10 +5416,11 @@
       { email: 'night-shift@example.com', role: 'moderator', invited_by: 'demo-admin', note: null, created_at: new Date(now - 190 * 60000).toISOString() }
     ];
     State.team.moderators = [
-      { user_id: '00000000-0000-4000-8000-000000000001', role: 'admin', note: '대표 계정', created_at: new Date(now - 9 * 86400000).toISOString() },
-      { user_id: '00000000-0000-4000-8000-000000000002', role: 'moderator', note: '주말 댓글·신고 검토', created_at: new Date(now - 2 * 86400000).toISOString() }
+      { user_id: 'demo-u-admin', role: 'admin', is_owner: true, note: '메인 책임자 · 대표 계정', created_at: new Date(now - 9 * 86400000).toISOString() },
+      { user_id: 'demo-u-mod', role: 'moderator', is_owner: false, note: '주말 댓글·신고 검토', created_at: new Date(now - 2 * 86400000).toISOString() }
     ];
     State.team.loaded = true; State.team.loading = false; State.team.error = ''; State.team.inviteError = ''; State.team.busy = false;
+    State.team.ownerPending = false; State.team.roleBusy = false; State.team.roleMsg = '';
     State.regions.codes = FEATURED_DEFAULT.slice();
     State.regions.saved = FEATURED_DEFAULT.slice();
     State.regions.dirty = false; State.regions.loaded = true; State.regions.loading = false;
@@ -5360,6 +5495,25 @@
     });
   }
 
+  /* 운영진 명단 — is_owner 열 포함 조회. admin_promote_superadmin.sql 미적용(42703 등)이면
+     is_owner 없이 다시 조회하고 ownerPending = true 로 표시합니다(앱은 그대로 동작). */
+  async function fetchModeratorsWithOwner() {
+    var res = null;
+    try { res = await State.sb.from('signal_moderators').select('user_id,role,note,is_owner,created_at').order('created_at', { ascending: true }); }
+    catch (e) { res = { error: e }; }
+    if (res && res.error) {
+      var c = String(res.error.code || ''), m = String(res.error.message || '');
+      if (c === '42703' || c === 'PGRST204' || /is_owner/i.test(m)) {
+        var res2 = null;
+        try { res2 = await State.sb.from('signal_moderators').select('user_id,role,note,created_at').order('created_at', { ascending: true }); }
+        catch (e2) { res2 = { error: e2 }; }
+        if (res2 && !res2.error && Array.isArray(res2.data)) res2.data.forEach(function (r) { r.is_owner = false; });
+        return { res: res2, ownerPending: true };
+      }
+    }
+    return { res: res, ownerPending: false };
+  }
+
   async function loadTeamData(silent) {
     if (State.mode === 'demo') { renderTeam(); return; }
     if (State.mode !== 'live' || !State.sb) return;
@@ -5381,16 +5535,24 @@
     if (!silent) { State.team.error = ''; if (State.tab === 'team') renderTeam(); }
     try {
       var res = await Promise.all([
-        State.sb.from('signal_moderators').select('user_id,role,note,created_at').order('created_at', { ascending: true }),
+        fetchModeratorsWithOwner(),
         State.sb.from('moderator_invites').select('email,role,invited_by,note,created_at').order('created_at', { ascending: false })
       ]);
       if (isExpiredError(res)) { State.team.loading = false; handleSessionExpired(); return; }
-      if (res[0] && res[0].error) {
-        var te = res[0].error;
+      var listOut = res[0] || {};
+      var listRes = listOut.res;
+      if (listRes && listRes.error) {
+        var te = listRes.error;
         State.team.error = '운영진 명단을 불러오지 못했어요 · ' + (te.message || te.code || '오류');
+        State.team.ownerPending = false;
       } else {
-        State.team.moderators = (res[0] && Array.isArray(res[0].data)) ? res[0].data : [];
+        State.team.moderators = (listRes && Array.isArray(listRes.data)) ? listRes.data : [];
+        State.team.ownerPending = !!listOut.ownerPending;
         State.team.error = '';
+        if (State.mode === 'live' && State.user) {
+          var selfRow = State.team.moderators.find(function (x) { return String(x.user_id) === String(State.user.id); });
+          if (selfRow) State.isOwner = isOwnerRow(selfRow);
+        }
       }
       if (res[1] && res[1].error) {
         var ie = res[1].error;
@@ -5462,6 +5624,12 @@
     staffList.textContent = '';
     var mods = State.team.moderators || [];
     $('staffCount').textContent = fmtNum(mods.length) + '명';
+    var rmsg = $('teamRoleMsg');
+    if (rmsg) {
+      if (State.team.roleMsg) { rmsg.hidden = false; rmsg.textContent = State.team.roleMsg; }
+      else if (manage && State.team.ownerPending) { rmsg.hidden = false; rmsg.textContent = ADMIN_ROLE_SQL_MSG; }
+      else { rmsg.hidden = true; rmsg.textContent = ''; }
+    }
     if (State.team.error) {
       staffList.appendChild(el('div', { class: 'empty sm', text: State.team.error }));
     } else if (State.team.loading && !mods.length) {
@@ -5473,24 +5641,53 @@
         var uid = String(m.user_id || '');
         var role = String(m.role || 'moderator');
         var isAdminRow = role === 'admin';
-        var isSelf = !!(State.user && State.user.id === uid);
+        var isOwner = isAdminRow && m.is_owner === true;
+        var isSelf = isSelfUid(uid);
+        var ownerSelf = isOwnerSelf();
         var meta = [];
         if (m.note) meta.push(String(m.note));
         if (uid) meta.push('UID ' + shortId(uid));
         if (m.created_at) meta.push(fmtRel(m.created_at));
+        var title = isOwner ? '👑 메인 책임자' : (isAdminRow ? '👑 최고관리자' : '부관리자');
+        if (isSelf) title += ' · 나';
+        var badge = null;
+        if (isOwner) badge = el('span', { class: 'tm-badge tm-owner', text: isSelf ? '본인 · 최고관리자' : '보호 계정' });
+        else if (isAdminRow && isSelf) badge = el('span', { class: 'tm-badge tm-self', text: '본인 · 최고관리자' });
+        var protectNote = null;
+        if (manage && isOwner && !isSelf) protectNote = el('span', { class: 'tm-protect', text: OWNER_PROTECTED_MSG });
+        else if (manage && isAdminRow && !isOwner && !ownerSelf) protectNote = el('span', { class: 'tm-protect', text: OWNER_ONLY_MSG });
         var kids = [
           el('div', { class: 'tm-main' }, [
-            el('b', { class: 'tm-email', text: (isAdminRow ? '👑 최고관리자' : '부관리자') + (isSelf ? ' · 나' : '') }),
-            el('span', { class: 'tm-meta', text: meta.join(' · ') })
+            el('b', { class: 'tm-email', text: title }),
+            el('span', { class: 'tm-meta', text: meta.join(' · ') }),
+            badge,
+            protectNote
           ])
         ];
+        var acts = [];
         if (manage && !isAdminRow) {
-          kids.push(el('button', {
+          acts.push(el('button', {
             class: 'btn danger-ghost sm tm-btn', type: 'button', text: '부관리자 해제',
             dataset: { modDel: uid }, attrs: { 'aria-label': shortId(uid) + ' 부관리자 해제' }
           }));
+          if (canPromoteRoles()) {
+            acts.push(el('button', {
+              class: 'btn primary sm tm-btn tm-promote', type: 'button', text: '최고관리자로 격상',
+              dataset: { modPromote: uid }, attrs: { 'aria-label': shortId(uid) + ' 최고관리자로 격상' }
+            }));
+          }
+        } else if (manage && isAdminRow && !isOwner && !isSelf && ownerSelf) {
+          acts.push(el('button', {
+            class: 'btn ghost sm tm-btn', type: 'button', text: '부관리자로 변경',
+            dataset: { modDemote: uid }, attrs: { 'aria-label': shortId(uid) + ' 부관리자로 변경' }
+          }));
+          acts.push(el('button', {
+            class: 'btn danger-ghost sm tm-btn', type: 'button', text: '권한 해제',
+            dataset: { modRevoke: uid }, attrs: { 'aria-label': shortId(uid) + ' 운영 권한 해제' }
+          }));
         }
-        staffList.appendChild(el('div', { class: 'team-row' + (isAdminRow ? ' is-admin' : ''), dataset: { staff: uid } }, kids));
+        if (acts.length) kids.push(el('div', { class: 'tm-act' }, acts));
+        staffList.appendChild(el('div', { class: 'team-row' + (isAdminRow ? ' is-admin' : '') + (isOwner ? ' is-owner' : ''), dataset: { staff: uid } }, kids));
       });
     }
   }
@@ -5599,6 +5796,146 @@
     State.team.moderators = (State.team.moderators || []).filter(function (x) { return String(x.user_id) !== String(uid); });
     toast('부관리자 권한을 해제했어요 · ' + shortId(uid), 'ok');
     renderAll();
+  }
+
+  /* ── 운영 권한 변경 (admin / moderator / none) — 확인 모달을 거쳐 admin_set_moderator_role RPC ──
+     · 최고관리자 격상과 최고관리자 강등·해제는 메인 책임자(is_owner)만 가능합니다.
+     · 메인 책임자 행은 누구도 변경할 수 없습니다(UI 숨김 + DB OWNER_PROTECTED).
+     · 최고관리자 격상은 경고 문구 + 확인 체크박스를 체크해야 [최고관리자로 격상] 버튼이 켜집니다. */
+  function roleNameOf(r) {
+    if (r === 'admin') return '최고관리자';
+    if (r === 'moderator') return '부관리자';
+    return '일반';
+  }
+  function isRoleRpcMissing(err) {
+    if (!err) return false;
+    var c = String(err.code || ''), m = String(err.message || '');
+    return c === 'PGRST202' || c === '42883' || c === '404' || Number(err.status) === 404
+      || /Could not find the function|admin_set_moderator_role/i.test(m);
+  }
+  function roleMsgForError(err) {
+    var c = String((err && err.code) || ''), m = String((err && err.message) || '');
+    if (isRoleRpcMissing(err)) return ADMIN_ROLE_SQL_MSG;
+    if (/OWNER_PROTECTED/.test(m)) return OWNER_PROTECTED_MSG;
+    if (/OWNER_ONLY/.test(m)) return OWNER_ONLY_MSG;
+    if (/CANNOT_DEMOTE_SELF/.test(m)) return '본인 권한은 스스로 낮출 수 없어요.';
+    if (/LAST_ADMIN/.test(m)) return '마지막 최고관리자는 변경할 수 없어요.';
+    if (/ADMIN_ONLY/.test(m)) return '최고관리자(admin)만 운영 권한을 변경할 수 있어요.';
+    if (c === '42501' || /row-level security|permission denied/i.test(m)) return '운영 권한을 변경할 권한이 없어요 · ' + (m || c);
+    return '운영 권한을 변경하지 못했어요 · ' + (m || c || '오류');
+  }
+  function roleCtxOf(uid) {
+    var id = String(uid || '');
+    var u = findUser(id);
+    var m = (State.team.moderators || []).find(function (x) { return String(x.user_id) === id; });
+    var role = (m && (m.role === 'admin' || m.role === 'moderator')) ? m.role
+      : ((u && (u.role === 'admin' || u.role === 'moderator')) ? u.role : 'user');
+    return {
+      uid: id, role: role, owner: role === 'admin' && ownerRowOf(id),
+      nickname: (u && u.nickname) || shortId(id), email: (u && u.email) || ''
+    };
+  }
+  function proposeModeratorRole(uid, apiRole, source) {
+    if (!uid || State.team.roleBusy) return;
+    if (!canManageTeam()) { toast('최고관리자(admin)만 운영 권한을 변경할 수 있어요.', 'warn'); return; }
+    var next = String(apiRole || '');
+    if (next !== 'admin' && next !== 'moderator' && next !== 'none') return;
+    var cx = roleCtxOf(uid);
+    if (cx.owner) { toast(OWNER_PROTECTED_MSG, 'warn'); return; }
+    var curApi = cx.role === 'admin' ? 'admin' : (cx.role === 'moderator' ? 'moderator' : 'none');
+    if (next === curApi) return;
+    if (isSelfUid(uid) && next !== 'admin') { toast('본인 권한은 스스로 낮출 수 없어요.', 'warn'); return; }
+    if (!isOwnerSelf() && (next === 'admin' || curApi === 'admin')) { toast(OWNER_ONLY_MSG, 'warn'); return; }
+    if (cx.role === 'admin' && !isOwnerSelf()) { toast(OWNER_ONLY_MSG, 'warn'); return; }
+    State.team.roleMsg = '';
+    var isPromote = next === 'admin';
+    var curLabel = roleNameOf(curApi), nextLabel = roleNameOf(next);
+    var lines = [
+      { dot: 'amber', text: '대상 · ' + cx.nickname + (cx.email ? ' · ' + cx.email : ' · UID ' + shortId(uid)) },
+      { dot: 'blue', text: '변경 · [' + curLabel + '] → [' + nextLabel + ']' }
+    ];
+    if (isPromote) lines.push({ dot: 'amber', text: '부여되는 권한 · 모든 회원 정보, 댓글·문의, 운영진 초대·해제, 다른 회원 격상' });
+    else if (curApi === 'admin' && next === 'moderator') lines.push({ dot: 'amber', text: '최고관리자 권한을 회수하고 부관리자 권한만 남겨요' });
+    else if (next === 'none') lines.push({ dot: 'amber', text: '운영 권한을 모두 해제하고 일반 회원으로 돌려요' });
+    openConfirmModal({
+      kind: 'moderator-role',
+      badge: isPromote ? '위험 확인 · 최고관리자 격상' : '관리자 확인 필요 · 운영 권한',
+      title: isPromote ? '최고관리자 격상 확인' : '운영 권한 변경 확인',
+      desc: isPromote
+        ? SUPERADMIN_WARN + ' 「' + cx.nickname + '」 님을 [' + curLabel + '] → [최고관리자]로 격상합니다. 아직 바뀌지 않았어요. 아래 확인 항목을 체크하고 [최고관리자로 격상]을 눌러야 적용돼요.'
+        : '「' + cx.nickname + '」 님의 운영 권한을 [' + curLabel + '] → [' + nextLabel + '](으)로 바꿉니다. 아직 바뀌지 않았어요. [' + (next === 'moderator' ? '부관리자로 변경' : '권한 해제') + ']를 누르면 적용되고 운영진 목록과 회원 카드에 바로 반영돼요.',
+      lines: lines,
+      note: isPromote
+        ? '최고관리자 격상은 즉시 모든 운영 권한을 부여해요. 메인 책임자만 격상·강등할 수 있고, 메인 책임자 계정은 보호돼요.'
+        : '운영 권한 변경은 즉시 적용돼요. 메인 책임자 계정은 보호되어 변경할 수 없어요.',
+      requireCheck: isPromote ? ('위 내용을 확인했고, 「' + cx.nickname + '」 님에게 최고관리자 권한을 부여합니다') : '',
+      confirmLabel: isPromote ? '최고관리자로 격상' : (next === 'moderator' ? '부관리자로 변경' : '권한 해제'),
+      warn: isPromote,
+      run: function () { saveModeratorRole(uid, next); }
+    });
+  }
+  function applyModeratorRoleLocal(uid, apiRole) {
+    var id = String(uid || '');
+    if (!id) return;
+    var teamRole = apiRole === 'none' ? null : apiRole;
+    var list = State.team.moderators || (State.team.moderators = []);
+    var row = null;
+    for (var i = 0; i < list.length; i++) if (String(list[i].user_id) === id) { row = list[i]; break; }
+    if (!teamRole) {
+      State.team.moderators = list.filter(function (x) { return String(x.user_id) !== id; });
+    } else if (row) {
+      row.role = teamRole;
+    } else {
+      State.team.moderators.push({ user_id: id, role: teamRole, is_owner: false, note: null, created_at: new Date().toISOString() });
+    }
+    var u = findUser(id);
+    if (u) u.role = teamRole || 'user';
+    if (State.mode === 'live' && State.user && String(State.user.id) === id && teamRole) State.role = teamRole;
+  }
+  function renderRoleDependent() {
+    if (State.tab === 'team') renderTeam();
+    if (State.tab === 'users') { renderUsers(); if (State.users.detailOpen) renderUserDrawer(); }
+    renderNav();
+  }
+  async function saveModeratorRole(uid, apiRole) {
+    var id = String(uid || '');
+    var next = String(apiRole || '');
+    if (!id || State.team.roleBusy) return;
+    if (!canManageTeam()) { toast('최고관리자(admin)만 운영 권한을 변경할 수 있어요.', 'warn'); return; }
+    var cx = roleCtxOf(id);
+    if (cx.owner) { toast(OWNER_PROTECTED_MSG, 'warn'); return; }
+    if (isSelfUid(id) && next !== 'admin') { toast('본인 권한은 스스로 낮출 수 없어요.', 'warn'); return; }
+    if (!isOwnerSelf() && (next === 'admin' || cx.role === 'admin')) { toast(OWNER_ONLY_MSG, 'warn'); return; }
+    State.team.roleMsg = '';
+    function doneMsg() {
+      return next === 'admin' ? ('최고관리자로 격상했어요 · ' + cx.nickname)
+        : (next === 'moderator' ? ('부관리자로 변경했어요 · ' + cx.nickname) : ('운영 권한을 해제했어요 · ' + cx.nickname));
+    }
+    if (State.mode === 'demo') {
+      applyModeratorRoleLocal(id, next);
+      toast(doneMsg() + ' · 데모(서버 미전송)', 'ok');
+      renderRoleDependent();
+      return;
+    }
+    if (State.mode !== 'live' || !State.sb) return;
+    State.team.roleBusy = true;
+    renderRoleDependent();
+    var res = null;
+    try { res = await State.sb.rpc('admin_set_moderator_role', { p_user_id: id, p_role: next, p_note: null }); }
+    catch (e) { res = { error: e }; }
+    State.team.roleBusy = false;
+    var err = res && res.error;
+    if (err) {
+      if (isExpiredError(err)) { handleSessionExpired(); return; }
+      var msg = roleMsgForError(err);
+      State.team.roleMsg = msg;
+      toast(msg, isRoleRpcMissing(err) ? 'warn' : 'err');
+      renderRoleDependent();
+      return;
+    }
+    applyModeratorRoleLocal(id, next);
+    toast(doneMsg(), 'ok');
+    renderRoleDependent();
   }
 
   /* ══════════════════════════ ⑦ 주요 지역 관리 ══════════════════════════
@@ -6291,8 +6628,12 @@
       if (b) onTeamInviteDelete(b.getAttribute('data-invite-del'));
     });
     $('staffList').addEventListener('click', function (e) {
-      var b = e.target && e.target.closest ? e.target.closest('button[data-mod-del]') : null;
-      if (b) onModeratorRemove(b.getAttribute('data-mod-del'));
+      var b = e.target && e.target.closest ? e.target.closest('button') : null;
+      if (!b) return;
+      if (b.hasAttribute('data-mod-del')) { onModeratorRemove(b.getAttribute('data-mod-del')); return; }
+      if (b.hasAttribute('data-mod-promote')) { proposeModeratorRole(b.getAttribute('data-mod-promote'), 'admin', 'team'); return; }
+      if (b.hasAttribute('data-mod-demote')) { proposeModeratorRole(b.getAttribute('data-mod-demote'), 'moderator', 'team'); return; }
+      if (b.hasAttribute('data-mod-revoke')) { proposeModeratorRole(b.getAttribute('data-mod-revoke'), 'none', 'team'); return; }
     });
     $('regList').addEventListener('click', function (e) {
       var b = e.target && e.target.closest ? e.target.closest('button[data-reg-act]') : null;

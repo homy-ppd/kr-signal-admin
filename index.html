@@ -438,9 +438,10 @@
           <div class="side-card">
             <div class="side-head"><h4>현재 운영진</h4><span class="side-sub" id="staffCount">0명</span></div>
             <div id="staffList" class="team-list"></div>
+            <p id="teamRoleMsg" class="f-msg" role="alert" hidden></p>
           </div>
         </div>
-        <p class="hint"><span class="hint-dot" aria-hidden="true">i</span> 최고관리자(<code>admin</code>)는 해제할 수 없어요(DB RLS도 <code>role &lt;&gt; 'admin'</code>만 삭제 허용). 부관리자는 다른 사람을 초대하거나 초대 명단을 볼 수 없어요. 명단의 UUID는 Supabase Authentication → Users 에서 확인할 수 있어요.</p>
+        <p class="hint"><span class="hint-dot" aria-hidden="true">i</span> 👑 <b>메인 책임자</b> 계정은 누구도 강등·해제·수정할 수 없어요(DB <code>is_owner</code> 보호). <b>최고관리자 격상·강등</b>은 메인 책임자만 할 수 있고, 격상은 경고 확인 모달의 체크박스를 체크해야 진행돼요. 부관리자 해제는 기존처럼 최고관리자(<code>admin</code>)가 할 수 있어요. 명단의 UUID는 Supabase Authentication → Users 에서 확인할 수 있어요.</p>
       </section>
 
       <!-- ⑦ 주요 지역 관리 (관리자 저장 → 일반 사용자 사이트 실시간 반영) -->
@@ -509,7 +510,11 @@
   <h3 id="confirmTitle" class="confirm-title">되돌리기 실행 확인</h3>
   <p id="confirmDesc" class="confirm-desc"></p>
   <div id="confirmDetails" class="confirm-details"></div>
-  <p class="confirm-note">작업 도우미 AI는 제안만 만들고 상태를 직접 바꾸지 않아요. [확인 후 실행]을 눌러야 적용되고, 실행 결과는 변경 이력(누가·언제·이전 값)에 감사 로그로 기록됩니다.</p>
+  <label id="confirmCheckWrap" class="confirm-check" hidden>
+    <input type="checkbox" id="confirmCheck">
+    <span id="confirmCheckLabel">확인했습니다</span>
+  </label>
+  <p class="confirm-note" id="confirmNote">작업 도우미 AI는 제안만 만들고 상태를 직접 바꾸지 않아요. [확인 후 실행]을 눌러야 적용되고, 실행 결과는 변경 이력(누가·언제·이전 값)에 감사 로그로 기록됩니다.</p>
   <div class="confirm-actions">
     <button id="confirmCancelBtn" class="btn ghost" type="button">취소</button>
     <button id="confirmOkBtn" class="btn primary" type="button">확인 후 실행</button>
@@ -535,6 +540,7 @@
   </div>
   <div class="ud-meta" id="udMeta"></div>
   <div class="ud-trust" id="udTrust"></div>
+  <div class="ud-trust ud-admin-role" id="udAdminRole"></div>
   <div class="ud-tabs" id="udTabs" role="tablist" aria-label="활동 종류">
     <button class="ud-tab on" type="button" role="tab" aria-selected="true" data-ud="all">전체</button>
     <button class="ud-tab" type="button" role="tab" aria-selected="false" data-ud="edit">수정한 신호</button>
